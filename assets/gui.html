@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForgeSoT</title>
+<style>
+/* VireoNet / KDE Breeze tokens: light #fcfcfc view, blue #1a6ea8/#3daee9 */
+:root{--bg:#eff0f1;--surface:#fcfcfc;--muted-bg:#e3e5e7;--border:#c4c9cd;--text:#232627;
+--muted:#5b6064;--accent:#1a6ea8;--highlight:#3daee9;--hl-soft:#dcf0fb;--ok:#1e7c45;--ok-bg:#e3f4ea;
+--warn:#9a4c00;--warn-bg:#fdeedd;--bad:#b8323f;--bad-bg:#fbe7e9;--radius:3px}
+[data-theme="dark"]{--bg:#2a2e32;--surface:#1b1e20;--muted-bg:#31363b;--border:#4d5359;--text:#fcfcfc;
+--muted:#a4abb2;--accent:#4fb3f0;--hl-soft:#1c3a4c;--ok:#4cc77f;--ok-bg:#163222;--warn:#f6a34b;
+--warn-bg:#3a2711;--bad:#f07580;--bad-bg:#3d1a1e}
+*{box-sizing:border-box}
+html,body{height:100%;overflow:hidden} /* app fits screen: NO whole-page scroll */
+body{margin:0;font:clamp(12px,1.6vw,13px)/1.45 "Noto Sans",system-ui,sans-serif;background:var(--bg);color:var(--text);
+display:flex;flex-direction:column;height:100vh;height:100dvh}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+/* thin scrollbars for every internal window/panel */
+nav,section,.tablewrap,pre,#login{scrollbar-width:thin;scrollbar-color:var(--border) transparent}
+nav::-webkit-scrollbar,section::-webkit-scrollbar,.tablewrap::-webkit-scrollbar,pre::-webkit-scrollbar{width:8px;height:8px}
+nav::-webkit-scrollbar-thumb,section::-webkit-scrollbar-thumb,.tablewrap::-webkit-scrollbar-thumb,pre::-webkit-scrollbar-thumb{background:var(--border);border-radius:4px}
+header{flex:0 0 auto;display:flex;gap:8px;align-items:center;padding:6px clamp(6px,2vw,12px);background:var(--surface);border-bottom:1px solid var(--border);min-height:41px}
+header b{font-size:15px;color:var(--accent);white-space:nowrap}header .sp{flex:1}
+header input{width:clamp(80px,32vw,260px);min-width:0}
+#navtoggle{display:none;padding:2px 9px;font-size:15px;line-height:1.2}
+main{flex:1 1 auto;min-height:0;display:flex;position:relative}
+nav{width:clamp(150px,24vw,210px);flex:0 0 auto;background:var(--surface);border-right:1px solid var(--border);
+padding:6px;overflow-y:auto;overflow-x:hidden;min-height:0}
+nav h4{margin:0}
+.navhead{display:flex;align-items:center;gap:4px;width:100%;text-align:left;background:none;border:0;color:var(--muted);
+text-transform:uppercase;font-size:10px;font-weight:700;letter-spacing:.05em;padding:7px 6px 3px;cursor:pointer}
+.navhead:hover{color:var(--accent);filter:none}
+.navhead .chev{display:inline-block;transition:transform .15s;font-size:9px}
+.navgroup.collapsed .navitems{display:none}
+.navgroup.collapsed .chev{transform:rotate(-90deg)}
+nav a{display:block;padding:2px 6px 2px 16px;color:var(--text);border-radius:var(--radius);cursor:pointer;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+nav>a{padding-left:6px}
+nav a:hover{background:var(--hl-soft);text-decoration:none}
+nav a.on{background:var(--highlight);color:#fff}
+section{flex:1 1 auto;min-width:0;min-height:0;padding:clamp(8px,2vw,12px) clamp(8px,2.5vw,16px);overflow:auto;background:var(--surface)}
+h2{font-size:clamp(15px,2.6vw,17px);margin:2px 0 8px}h3{font-size:14px;margin:10px 0 6px}
+input,select,textarea{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:var(--radius);padding:4px 6px;margin:1px 0;width:100%;font:inherit;min-width:0}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--highlight);outline-offset:0;border-color:var(--highlight)}
+input:disabled,select:disabled,textarea:disabled{background:var(--muted-bg);color:var(--muted)}
+button{background:var(--accent);color:#fff;border:1px solid var(--accent);border-radius:var(--radius);padding:4px 12px;cursor:pointer;font:inherit;white-space:nowrap}
+button:hover{filter:brightness(1.1)}
+button.ghost{background:var(--surface);color:var(--text);border-color:var(--border)}
+/* each table lives in its own scrolling window */
+.tablewrap{overflow:auto;max-height:calc(100dvh - 215px);min-height:90px;border:1px solid var(--border);border-radius:var(--radius)}
+.tablewrap.tall{max-height:calc(100dvh - 250px)}
+table{width:100%;border-collapse:collapse;background:var(--surface);font-size:12.5px}
+th,td{text-align:left;padding:3px 8px;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere}
+th{background:var(--muted-bg);position:sticky;top:0;font-weight:600;white-space:nowrap;z-index:1}
+tr.row{cursor:pointer}tr.row:hover td{background:var(--hl-soft)}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:10px 12px;margin:10px 0;min-width:0}
+.card>h3{cursor:pointer;user-select:none}
+.card>h3::before{content:"▾ ";color:var(--muted);font-size:11px}
+.card.collapsed>h3::before{content:"▸ "}
+.card.collapsed>*:not(h3){display:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),1fr));gap:8px}
+.grid .card{margin:0;cursor:pointer}.grid .n{font-size:22px;font-weight:700;color:var(--accent)}
+.bar{height:8px;background:var(--muted-bg);border-radius:4px;overflow:hidden;min-width:60px}.bar i{display:block;height:100%;background:var(--highlight)}
+.err{color:var(--bad);white-space:pre-wrap}.muted{color:var(--muted);font-size:12px}
+label{font-size:12px;color:var(--muted);display:block;margin-top:7px}
+.rowflex{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.rowflex>*{flex:0 1 auto}.rowflex input{flex:1 1 120px}
+#login{flex:0 1 auto;width:min(340px,calc(100vw - 24px));margin:auto;overflow:auto;max-height:calc(100dvh - 70px)}
+pre{overflow:auto;max-height:45dvh;background:var(--bg);padding:8px;border-radius:var(--radius)}
+.pill{display:inline-block;padding:0 7px;border-radius:9px;font-size:11px;background:var(--hl-soft);color:var(--accent);white-space:nowrap}
+.pill.ok{background:var(--ok-bg);color:var(--ok)}.pill.warn{background:var(--warn-bg);color:var(--warn)}
+.pill.bad{background:var(--bad-bg);color:var(--bad)}
+.formgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:2px 18px;max-width:1100px}
+fieldset,details.fsec{border:1px solid var(--border);border-radius:6px;margin:10px 0;padding:4px 14px 12px;min-width:0}
+legend,details.fsec>summary{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;padding:4px;cursor:pointer;user-select:none}
+.savebar{position:sticky;bottom:0;background:var(--surface);padding:8px 0;border-top:1px solid var(--border);z-index:2}
+.rackgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:14px}
+.hint{font-size:11.5px;color:var(--muted);margin:2px 0}
+/* auto-adjust to screen size */
+@media (max-width:900px){nav{width:clamp(132px,30vw,170px)}header .pill{display:none}}
+@media (max-width:640px){
+  #navtoggle{display:block}#who{display:none}
+  nav{position:absolute;top:0;left:0;bottom:0;z-index:20;width:min(230px,78vw);
+  transform:translateX(-105%);transition:transform .18s;box-shadow:2px 0 12px rgba(0,0,0,.18)}
+  body.navopen nav{transform:none}
+  .tablewrap,.tablewrap.tall{max-height:calc(100dvh - 235px)}
+}
+@media (max-height:560px){.tablewrap{max-height:calc(100dvh - 195px)}.card{padding:7px 10px;margin:7px 0}}
+</style></head><body>
+<header><button class="ghost" id="navtoggle" title="Menu" aria-label="Toggle navigation">☰</button><b>ForgeSoT</b><span class="pill">GUI mode</span><span class="sp"></span>
+<input id="topq" placeholder="Global search… (Enter)"><span id="who" class="muted"></span>
+<button class="ghost" id="theme" title="Toggle light/dark">◐</button>
+<button class="ghost" id="logout" style="display:none">Log out</button></header>
+<div id="login" class="card" style="display:none">
+<h2>Log in</h2><label>Username</label><input id="lu" autocomplete="username">
+<label>Password</label><input id="lp" type="password" autocomplete="current-password">
+<p><button id="loginbtn">Log in</button></p><p class="err" id="lerr"></p></div>
+<main id="app" style="display:none"><nav id="nav"></nav><section id="view"></section></main>
+<script>
+"use strict";
+let SCHEMA=null,CSRF="",CUR=null;
+let NAVOPEN={};try{NAVOPEN=JSON.parse(localStorage.getItem("forgesot-nav")||"{}");}catch(_){NAVOPEN={};}
+function saveNav(){try{localStorage.setItem("forgesot-nav",JSON.stringify(NAVOPEN));}catch(_){}}
+function fitScreen(){const w=innerWidth;document.body.dataset.size=w<=640?"small":(w<=900?"medium":"large");
+  if(w>640)document.body.classList.remove("navopen");}
+addEventListener("resize",fitScreen);
+if(window.ResizeObserver)new ResizeObserver(fitScreen).observe(document.body);
+function makeCardsCollapsible(){document.querySelectorAll("#view .card>h3").forEach(h=>{
+  h.title="Click to collapse/expand";h.onclick=()=>h.parentElement.classList.toggle("collapsed");});}
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(method,path,body){
+  const r=await fetch(path,{method,headers:{"content-type":"application/json","x-csrf-token":CSRF},
+    body:body===undefined?undefined:JSON.stringify(body)});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok){const e=data.error||{};const fields=e.fields?Object.entries(e.fields).map(([k,v])=>k+": "+v).join("; "):"";
+    throw new Error((e.message||("HTTP "+r.status))+(fields?" ("+fields+")":""));}
+  return data;
+}
+async function download(path,filename){
+  const r=await fetch(path,{headers:{"x-csrf-token":CSRF}});
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  const blob=await r.blob();const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download=filename;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+}
+async function boot(){
+  try{const me=await api("GET","/api/v1/auth/me");CSRF=me.csrf_token||"";
+    $("who").textContent=me.user.username+(me.user.is_superuser?" (admin)":"");
+    $("logout").style.display="";$("login").style.display="none";$("app").style.display="flex";
+    SCHEMA=await api("GET","/api/v1/schema");renderNav();dashboard();
+  }catch(e){$("login").style.display="block";$("app").style.display="none";}
+}
+$("loginbtn").onclick=async()=>{try{
+  const r=await api("POST","/api/v1/auth/login",{username:$("lu").value,password:$("lp").value});
+  CSRF=r.csrf_token;boot();}catch(e){$("lerr").textContent=e.message;}};
+["lu","lp"].forEach(id=>$(id).onkeydown=ev=>{if(ev.key==="Enter")$("loginbtn").click();});
+$("logout").onclick=async()=>{await api("POST","/api/v1/auth/logout",{});location.reload();};
+function renderNav(){
+  const groups={};
+  SCHEMA.entities.forEach(e=>{(groups[e.group]=groups[e.group]||[]).push(e);});
+  const names=Object.keys(groups).sort();
+  $("nav").innerHTML='<a data-dash="1"><b>Dashboard</b></a>'+names.map((g,i)=>{
+    const open=(g in NAVOPEN)?NAVOPEN[g]:(i<3); /* first groups expanded, rest collapsed */
+    return '<div class="navgroup'+(open?"":" collapsed")+'" data-group="'+esc(g)+'">'+
+    '<h4><button class="navhead" aria-expanded="'+open+'"><span class="chev">▾</span>'+esc(g)+
+    ' <span class="muted">('+groups[g].length+')</span></button></h4><div class="navitems">'+
+    groups[g].map(e=>'<a data-plural="'+e.plural+'">'+esc(e.plural)+"</a>").join("")+"</div></div>";}).join("");
+  $("nav").querySelectorAll(".navhead").forEach(b=>b.onclick=()=>{
+    const grp=b.closest(".navgroup"),g=grp.dataset.group;
+    grp.classList.toggle("collapsed");
+    NAVOPEN[g]=!grp.classList.contains("collapsed");
+    b.setAttribute("aria-expanded",NAVOPEN[g]);saveNav();});
+  $("nav").querySelectorAll("a").forEach(a=>a.onclick=()=>{
+    $("nav").querySelectorAll("a").forEach(x=>x.classList.remove("on"));a.classList.add("on");
+    if(innerWidth<=640)document.body.classList.remove("navopen");
+    if(a.dataset.dash)dashboard();else listView(a.dataset.plural);});
+}
+async function dashboard(){
+  const st=await api("GET","/api/v1/status");
+  const cards=SCHEMA.entities.filter(e=>(st.counts[e.plural]||0)>0).map(e=>
+    '<div class="card" data-p="'+e.plural+'"><div class="n">'+st.counts[e.plural]+'</div>'+esc(e.plural)+"</div>").join("");
+  $("view").innerHTML="<h2>Dashboard</h2><p class=muted>"+st.entity_count+" entity types · ForgeSoT "+esc(st.version)+"</p>"+
+    '<div class="rowflex"><input id="gq" placeholder="Global search…"><button id="gbtn">Search</button></div><div id="gres"></div>'+
+    '<div class="card"><h3>Inventory &amp; webhooks</h3><p>'+
+    '<button class="ghost" id="inv-ansible">Ansible inventory ↓</button> '+
+    '<button class="ghost" id="inv-nornir">Nornir inventory ↓</button> '+
+    '<button class="ghost" id="wh-deliveries">Webhook deliveries</button> '+
+    '<button class="ghost" id="wh-hooks">Webhooks</button></p><p class="err" id="dasherr"></p></div>'+
+    '<div class="grid" style="margin-top:14px">'+(cards||'<p class="muted">No objects yet. Pick an entity on the left and create one.</p>')+"</div>";
+  $("view").querySelectorAll("[data-p]").forEach(c=>c.onclick=()=>listView(c.dataset.p));
+  $("inv-ansible").onclick=()=>download("/api/v1/inventory/ansible","ansible-inventory.json").catch(e=>$("dasherr").textContent=e.message);
+  $("inv-nornir").onclick=()=>download("/api/v1/inventory/nornir","nornir-inventory.json").catch(e=>$("dasherr").textContent=e.message);
+  $("wh-deliveries").onclick=()=>listView("webhook-deliveries");
+  $("wh-hooks").onclick=()=>listView("webhooks");
+  $("gbtn").onclick=async()=>{const r=await api("GET","/api/v1/search?q="+encodeURIComponent($("gq").value));
+    $("gres").innerHTML=Object.keys(r.results).map(p=>"<h3>"+esc(p)+"</h3>"+
+      r.results[p].results.map(x=>'<div><a href="#" data-p="'+p+'" data-id="'+x.id+'">'+esc(x.label)+"</a></div>").join("")).join("")||'<p class="muted">No matches</p>';
+    $("gres").querySelectorAll("a").forEach(a=>a.onclick=ev=>{ev.preventDefault();detailView(a.dataset.p,a.dataset.id);});};
+  makeCardsCollapsible();
+}
+function entOf(plural){return SCHEMA.entities.find(e=>e.plural===plural);}
+let PAGE={offset:0,limit:50,q:""};
+async function listView(plural,keep){
+  CUR=plural;if(!keep)PAGE={offset:0,limit:50,q:""};
+  const e=entOf(plural);
+  const data=await api("GET","/api/v1/"+plural+"?limit="+PAGE.limit+"&offset="+PAGE.offset+
+    (PAGE.q?"&q="+encodeURIComponent(PAGE.q):""));
+  const cols=e.fields.filter(f=>!["id","created","updated","version","comments","custom_fields","tags","source","external_ref","description"].includes(f.name)).slice(0,6);
+  $("view").innerHTML="<h2>"+esc(plural)+'</h2><div class="rowflex"><input id="q" placeholder="Search…" value="'+esc(PAGE.q)+'">'+
+    '<button id="search">Search</button><button id="new">+ New '+esc(e.name)+'</button>'+
+    '<button class="ghost" id="csvexport">Export CSV ↓</button></div>'+
+    "<p class=muted>"+data.count+' object(s)</p><div class="tablewrap"><table><tr>' +cols.map(c=>"<th>"+esc(c.name)+"</th>").join("")+
+    (plural==="prefixes"?"<th>utilization</th>":"")+"</tr>"+
+    data.results.map(r=>'<tr class="row" data-id="'+r.id+'">'+cols.map(c=>"<td>"+cell(r[c.name])+"</td>").join("")+
+      (plural==="prefixes"?'<td><div class="bar"><i style="width:'+Math.min(100,r.utilization||0)+'%"></i></div>'+(r.utilization??0)+"%</td>":"")+"</tr>").join("")+
+    '</table></div><p><button class="ghost" id="prev">← Prev</button> <button class="ghost" id="next">Next →</button></p>';
+  $("search").onclick=()=>{PAGE.q=$("q").value;PAGE.offset=0;listView(plural,true);};
+  $("csvexport").onclick=()=>download("/api/v1/"+plural+"/export.csv"+(PAGE.q?"?q="+encodeURIComponent(PAGE.q):""),plural+".csv").catch(err=>alert(err.message));
+  $("new").onclick=()=>formView(plural,null);
+  $("prev").onclick=()=>{PAGE.offset=Math.max(0,PAGE.offset-PAGE.limit);listView(plural,true);};
+  $("next").onclick=()=>{if(data.next!==null){PAGE.offset=data.next;listView(plural,true);}};
+  $("view").querySelectorAll("tr.row").forEach(tr=>tr.onclick=()=>detailView(plural,tr.dataset.id));
+}
+function fmt(v){if(v===null||v===undefined)return "";if(typeof v==="object")return JSON.stringify(v);return v;}
+function cell(v){const t=fmt(v);
+  if(typeof t==="string"&&/^(active|delivered|online|up|success)$/.test(t))return '<span class="pill ok">'+esc(t)+"</span>";
+  if(typeof t==="string"&&/^(failed|dead|offline|down|error)$/.test(t))return '<span class="pill bad">'+esc(t)+"</span>";
+  if(typeof t==="string"&&/^(pending|planned|maintenance|warning)$/.test(t))return '<span class="pill warn">'+esc(t)+"</span>";
+  return esc(t);}
+async function detailView(plural,id){
+  const e=entOf(plural);const o=await api("GET","/api/v1/"+plural+"/"+id+"?nested=1");
+  let extra="";
+  if(plural==="prefixes"){
+    const u=await api("GET","/api/v1/prefixes/"+id+"/utilization");
+    const ch=await api("GET","/api/v1/prefixes/"+id+"/children");
+    const avail=await api("GET","/api/v1/prefixes/"+id+"/available-ips?count=5").catch(()=>({available:[]}));
+    extra='<div class="card"><h3>Utilization '+u.utilization_percent+'%</h3><div class="bar"><i style="width:'+
+      Math.min(100,u.utilization_percent)+'%"></i></div><p class="muted">Children: '+ch.count+
+      " · Next free IPs (preview): "+esc((avail.available||[]).join(", "))+"</p>"+
+      '<button id="allocip">Allocate next IP</button> <span id="allocmsg"></span></div>';
+  }
+  if(plural==="racks"){
+    const el=await api("GET","/api/v1/racks/"+id+"/elevation").catch(()=>null);
+    if(el){
+      const grid=face=>{
+        const byUnit={};(el[face]||[]).forEach(d=>{for(let u=d.unit;u<d.unit+d.height;u++)byUnit[u]=d;});
+        let rows="";for(let u=el.u_height;u>=1;u--){const d=byUnit[u];
+          rows+="<tr><td style='width:50px'>U"+u+"</td><td>"+(d?esc(d.name||d.device_id)+" ("+d.height+"U)":"")+"</td></tr>";}
+        return "<h4>"+face+" ("+(face==="front"?el.front_utilization_percent:el.rear_utilization_percent)+'%)</h4><div class="tablewrap tall"><table>'+rows+"</table></div>";};
+      extra+='<div class="card"><h3>Rack elevation ('+el.u_height+'U)</h3>'+
+        '<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px"><div>'+grid("front")+"</div><div>"+grid("rear")+"</div></div>"+
+        ((el.reservations||[]).length?"<p class=muted>Reservations: "+esc(JSON.stringify(el.reservations))+"</p>":"")+"</div>";
+    }
+  }
+  if(["interfaces","cables","front-ports","rear-ports","circuit-terminations","console-ports","power-ports","power-outlets"].includes(plural)){
+    extra+='<div class="card"><h3>Cable trace</h3><button id="tracebtn">Trace</button> <span id="tracemsg"></span><div id="traceout"></div></div>';
+  }
+  if(plural==="webhooks"){
+    extra+='<div class="card"><h3>Webhook</h3><button id="whtest">Send test event</button> <span id="whtestmsg"></span>'+
+      '<p><button class="ghost" id="whdel">View deliveries</button></p></div>';
+  }
+  if(plural==="webhook-deliveries"&&(o.status==="dead"||o.status==="failed")){
+    extra+='<div class="card"><h3>Delivery</h3><button id="whretry">Retry delivery</button> <span id="whretrymsg"></span></div>';
+  }
+  const journal=await api("GET","/api/v1/"+plural+"/"+id+"/journal").catch(()=>({results:[]}));
+  $("view").innerHTML="<h2>"+esc(o.name||o.label||o.id)+'</h2><p class="muted">'+esc(e.name)+" · "+esc(o.id)+" · v"+o.version+"</p>"+
+    '<p><button id="edit">Edit</button> <button class="ghost" id="del">Delete</button> <button class="ghost" id="back">← '+esc(plural)+"</button></p>"+
+    extra+'<div class="tablewrap tall"><table>'+e.fields.map(f=>{
+      const nested=o[f.name.replace(/_id$/,"")];
+      const label=(f.type==="fk"&&nested&&nested.label)?" ("+esc(nested.label)+")":"";
+      return "<tr><th style='width:220px'>"+esc(f.name)+"</th><td>"+esc(fmt(o[f.name]))+label+"</td></tr>";}).join("")+"</table></div>"+
+    '<div class="card"><h3>Journal</h3>'+journal.results.map(j=>"<p>"+esc(j.created)+" — "+esc(j.comments)+"</p>").join("")+
+    '<div class="rowflex"><input id="jtext" placeholder="Add journal note…"><button id="jadd">Add</button></div></div>'+
+    '<p class="err" id="derr"></p>';
+  makeCardsCollapsible();
+  $("back").onclick=()=>listView(plural);
+  $("edit").onclick=()=>formView(plural,o);
+  $("del").onclick=async()=>{if(!confirm("Delete this object?"))return;
+    try{await api("DELETE","/api/v1/"+plural+"/"+id);listView(plural);}catch(err){$("derr").textContent=err.message;}};
+  $("jadd").onclick=async()=>{try{await api("POST","/api/v1/"+plural+"/"+id+"/journal",{comments:$("jtext").value});detailView(plural,id);}catch(err){$("derr").textContent=err.message;}};
+  const ab=$("allocip");if(ab)ab.onclick=async()=>{try{const ip=await api("POST","/api/v1/prefixes/"+id+"/available-ips",{});
+    $("allocmsg").textContent="Allocated "+ip.address;setTimeout(()=>detailView(plural,id),800);}catch(err){$("allocmsg").textContent=err.message;}};
+  const tb=$("tracebtn");if(tb)tb.onclick=async()=>{try{
+    const t=await api("GET","/api/v1/"+plural+"/"+id+"/trace");
+    $("traceout").innerHTML="<p class=muted>ends: "+esc(t.termination_reason)+"</p><ol>"+
+      t.hops.map(h=>"<li>"+esc(h.object_type)+" — "+esc(h.label)+"</li>").join("")+"</ol>"+
+      ((t.branches&&t.branches.length)?"<h4>Breakout branches</h4>"+t.branches.map(b=>
+        "<p>cable "+esc(b.cable_id)+": "+b.terminations.map(x=>esc(x.object_type)+" "+esc(x.label)).join(" · ")+"</p>").join(""):"");
+  }catch(err){$("tracemsg").textContent=err.message;}};
+  const wt=$("whtest");if(wt)wt.onclick=async()=>{try{
+    const r=await api("POST","/api/v1/webhooks/"+id+"/test",{});
+    $("whtestmsg").textContent="Queued delivery "+r.delivery_id;
+  }catch(err){$("whtestmsg").textContent=err.message;}};
+  const wd=$("whdel");if(wd)wd.onclick=()=>listView("webhook-deliveries");
+  const wr=$("whretry");if(wr)wr.onclick=async()=>{try{
+    await api("POST","/api/v1/webhook-deliveries/"+id+"/retry",{});
+    $("whretrymsg").textContent="Re-queued";setTimeout(()=>detailView(plural,id),800);
+  }catch(err){$("whretrymsg").textContent=err.message;}};
+}
+async function formView(plural,existing){
+  const e=entOf(plural);
+  // EVERY field is rendered: writable enabled, read-only/computed disabled
+  // with reason (field-editable audit: no field hidden or missing).
+  const fkOptions={};
+  for(const f of e.fields){if((f.type==="fk"||f.type==="fklist")&&f.fk){
+    const te=SCHEMA.entities.find(x=>x.name===f.fk);
+    if(te){const d=await api("GET","/api/v1/"+te.plural+"?limit=1000&brief=1").catch(()=>({results:[]}));
+      fkOptions[f.name]=d.results;
+      // selected value must be present even if beyond the first page,
+      // otherwise saving the form would silently clear the FK
+      const wanted=existing?(Array.isArray(existing[f.name])?existing[f.name]:[existing[f.name]]):[];
+      for(const wid of wanted){if(wid&&!fkOptions[f.name].some(x=>x.id===wid)){
+        const one=await api("GET","/api/v1/"+te.plural+"/"+wid+"?brief=1").catch(()=>null);
+        if(one)fkOptions[f.name].push(one);}}}}}
+  const writable=f=>f.mutability==="writable"||(e.name==="user"&&f.name==="password");
+  const renderField=f=>{
+      const v=existing?existing[f.name]:"";
+      const dis=writable(f)?"":" disabled";
+      const df=' data-field="'+esc(f.name)+'" data-mutability="'+esc(f.mutability)+'"';
+      let input;
+      if(f.type==="enum")input='<select id="f_'+f.name+'"'+df+dis+'><option value=""></option>'+
+        f.enum_values.map(x=>'<option '+(x===v?"selected":"")+">"+esc(x)+"</option>").join("")+"</select>";
+      else if(f.type==="bool")input='<select id="f_'+f.name+'"'+df+dis+'><option value="">(unset)</option><option value="true" '+(v===true?"selected":"")+'>true</option><option value="false" '+(v===false?"selected":"")+">false</option></select>";
+      else if(f.type==="fk")input='<select id="f_'+f.name+'"'+df+dis+'><option value=""></option>'+
+        (fkOptions[f.name]||[]).map(x=>'<option value="'+x.id+'" '+(x.id===v?"selected":"")+">"+esc(x.label)+"</option>").join("")+"</select>";
+      else if(f.type==="fklist")input='<select id="f_'+f.name+'"'+df+dis+' multiple size="4">'+
+        (fkOptions[f.name]||[]).map(x=>'<option value="'+x.id+'" '+((Array.isArray(v)&&v.includes(x.id))?"selected":"")+">"+esc(x.label)+"</option>").join("")+"</select>";
+      else if(f.name==="tags"||f.type==="strings")
+        input='<input id="f_'+f.name+'"'+df+dis+' placeholder="comma, separated" value="'+esc(Array.isArray(v)?v.join(", "):(v??""))+'">';
+      else if(f.type==="date")input='<input id="f_'+f.name+'"'+df+dis+' type="date" value="'+esc(v??"")+'">';
+      else if(f.type==="datetime")input='<input id="f_'+f.name+'"'+df+dis+' type="datetime-local" value="'+esc(v?String(v).slice(0,16):"")+'">';
+      else if(["json","ints","text"].includes(f.type)||f.name==="custom_fields")
+        input='<textarea id="f_'+f.name+'"'+df+dis+' rows="3">'+esc(v===null||v===undefined?"":(typeof v==="object"?JSON.stringify(v,null,1):v))+"</textarea>";
+      else input='<input id="f_'+f.name+'"'+df+dis+' value="'+esc(v??"")+'"'+(f.name==="password"?' type="password"':"")+">";
+      let hint="";
+      if(!writable(f))hint='<div class="hint">'+esc(f.mutability)+" — set by the system, not editable</div>";
+      else if(e.name==="permission"&&f.name==="constraints")
+        hint='<div class="hint">Object-level RBAC (optional JSON): {"all":[{"field":"tenant_id","op":"eq","value":"&lt;id&gt;"}]} — ops eq/ne/in/not_in/is_null/not_null; field = declared field or one FK hop like tenant_id.slug. Empty = all objects.</div>';
+      else if(f.name==="custom_fields")hint='<div class="hint">JSON object; keys must be declared custom fields for this entity.</div>';
+      else if(f.type==="fklist")hint='<div class="hint">Ctrl/Cmd-click for multiple.</div>';
+      else if(f.type==="ints")hint='<div class="hint">JSON array of integers, e.g. [443, 80]</div>';
+      return "<div><label>"+esc(f.name)+(f.required?" *":"")+' <span class="muted">'+esc(f.type)+
+        (f.fk?" → "+esc(f.fk):"")+"</span></label>"+input+hint+"</div>";
+  };
+  const common=["description","comments","tags","custom_fields","source","external_ref"];
+  const main=e.fields.filter(f=>!common.includes(f.name));
+  const extra=e.fields.filter(f=>common.includes(f.name));
+  $("view").innerHTML="<h2>"+(existing?"Edit ":"New ")+esc(e.name)+"</h2>"+
+    '<details class="fsec" open><summary>'+esc(e.name)+' fields</summary><div class="formgrid">'+
+    main.map(renderField).join("")+"</div></details>"+
+    (extra.length?'<details class="fsec" open><summary>Description, tags &amp; custom fields</summary><div class="formgrid">'+
+      extra.map(renderField).join("")+"</div></details>":"")+
+    '<p class="savebar"><button id="save">Save</button> <button class="ghost" id="cancel">Cancel</button></p><p class="err" id="ferr"></p>';
+  $("cancel").onclick=()=>existing?detailView(plural,existing.id):listView(plural);
+  $("save").onclick=async()=>{
+    const body={};
+    for(const f of e.fields){
+      if(!writable(f))continue;
+      const el=$("f_"+f.name);if(!el)continue;
+      if(f.type==="fklist"){
+        const vals=[...el.selectedOptions].map(o=>o.value);
+        if(vals.length||existing)body[f.name]=vals;
+        continue;
+      }
+      let v=el.value.trim();
+      if(v===""){if(existing&&existing[f.name]!==null&&existing[f.name]!==undefined)body[f.name]=null;continue;}
+      if(f.type==="bool")v=(v==="true");
+      else if(["int","vid","asn"].includes(f.type))v=parseInt(v,10);
+      else if(["decimal","lat","long"].includes(f.type))v=parseFloat(v);
+      else if(f.name==="tags"||f.type==="strings")v=v.split(",").map(x=>x.trim()).filter(Boolean);
+      else if(f.type==="datetime")v=v.length===16?v+":00Z":v;
+      else if(["json","ints"].includes(f.type)||f.name==="custom_fields"){
+        try{v=JSON.parse(v);}catch(_){$("ferr").textContent=f.name+": invalid JSON";return;}}
+      body[f.name]=v;}
+    try{
+      if(existing){await api("PATCH","/api/v1/"+plural+"/"+existing.id,body);detailView(plural,existing.id);}
+      else{const o=await api("POST","/api/v1/"+plural,body);
+        if(o.token)alert("API token (shown once):\n"+o.token);
+        detailView(plural,o.id);}
+    }catch(err){$("ferr").textContent=err.message;}
+  };
+}
+$("navtoggle").onclick=()=>document.body.classList.toggle("navopen");
+fitScreen();
+$("theme").onclick=()=>{const h=document.documentElement;
+  h.dataset.theme=h.dataset.theme==="dark"?"light":"dark";};
+$("topq").onkeydown=async ev=>{if(ev.key!=="Enter")return;
+  await dashboard();$("gq").value=$("topq").value;$("gbtn").click();};
+boot();
+</script></body></html>

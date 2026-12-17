@@ -1,0 +1,28 @@
+# ForgeSoT example. Two profiles:
+#   docker compose --profile gui up -d     # GUI + API on :8080
+#   docker compose --profile api up -d     # API-only on :8081
+# Set admin credentials in the environment (or a local .env, never commit):
+#   FORGESOT_ADMIN_USER=admin FORGESOT_ADMIN_PASSWORD=<strong-password>
+services:
+  forgesot-gui:
+    profiles: ["gui"]
+    build: .
+    environment:
+      FORGESOT_GUI: "1"
+      FORGESOT_ADMIN_USER: "${FORGESOT_ADMIN_USER:-}"
+      FORGESOT_ADMIN_PASSWORD: "${FORGESOT_ADMIN_PASSWORD:-}"
+    ports: ["8080:8080"]
+    volumes: ["forgesot-data:/data"]
+    restart: unless-stopped
+  forgesot-api:
+    profiles: ["api"]
+    build: .
+    environment:
+      FORGESOT_GUI: "0"
+      FORGESOT_ADMIN_USER: "${FORGESOT_ADMIN_USER:-}"
+      FORGESOT_ADMIN_PASSWORD: "${FORGESOT_ADMIN_PASSWORD:-}"
+    ports: ["8081:8080"]
+    volumes: ["forgesot-data:/data"]
+    restart: unless-stopped
+volumes:
+  forgesot-data:
