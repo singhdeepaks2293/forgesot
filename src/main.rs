@@ -169,7 +169,13 @@ fn cmd_serve(db_path: &str, opts: &HashMap<String, String>, flags: &[String]) ->
     }
     let _lock = acquire_lock(db_path)?;
     let conn = db::open(db_path)?;
+    db::migrate(&conn)?; // additive migrations (e.g. SSO M6 columns) before drift check
     db::drift_check(&conn)?; // refuse to serve on drift (8.4)
+    if let Ok(issuer) = std::env::var("MOLECULE_OIDC_ISSUER") {
+        if !issuer.trim().is_empty() {
+            println!("OIDC relying party configured for issuer {}", issuer.trim());
+        }
+    }
     if db::count(&conn, "user") == 0 {
         eprintln!("WARNING: no users exist; run `forgesot init` with FORGESOT_ADMIN_* env first");
     }

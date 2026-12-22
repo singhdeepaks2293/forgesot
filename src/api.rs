@@ -19,6 +19,9 @@ pub struct AppState {
     pub gui: bool,
     pub allow_private_webhooks: bool,
     pub login_failures: Mutex<HashMap<String, Vec<i64>>>,
+    pub oidc: Option<Arc<crate::oidc::Oidc>>,
+    /// Pending authorization-code flows: state -> (nonce, PKCE verifier, expiry).
+    pub oidc_pending: Mutex<HashMap<String, (String, String, i64)>>,
 }
 
 pub fn router(conn: Connection, gui: bool) -> Router {
@@ -26,11 +29,22 @@ pub fn router(conn: Connection, gui: bool) -> Router {
 }
 
 pub fn router_with_options(conn: Connection, gui: bool, allow_private_webhooks: bool) -> Router {
+    router_with_oidc(conn, gui, allow_private_webhooks, crate::oidc::Oidc::from_env())
+}
+
+pub fn router_with_oidc(
+    conn: Connection,
+    gui: bool,
+    allow_private_webhooks: bool,
+    oidc: Option<Arc<crate::oidc::Oidc>>,
+) -> Router {
     let state = Arc::new(AppState {
         conn: Mutex::new(conn),
         gui,
         allow_private_webhooks,
         login_failures: Mutex::new(HashMap::new()),
+        oidc,
+        oidc_pending: Mutex::new(HashMap::new()),
     });
     // webhook delivery worker (serve mode; Weak ref so it exits with state)
     crate::webhooks::spawn_worker(Arc::downgrade(&state));
@@ -980,6 +994,36 @@ fn handle(
             err_resp(503, "not_ready", "database not ready")
         };
     }
+    // Public auth config for the GUI login screen (no secrets).
+    if path == "/api/v1/auth/config" && *method == Method::GET {
+        return resp(200, json!({
+            "local_login": true,
+            "oidc_enabled": state.oidc.is_some(),
+            "oidc_login_url": if state.oidc.is_some() { json!("/auth/oidc/login") } else { Value::Null },
+        }));
+    }
+    // OIDC relying-party routes (network I/O happens before the DB lock).
+    if path.starts_with("/auth/oidc/") {
+        return handle_oidc(state, method, path, query, headers);
+    }
+    // Bearer OIDC JWT: verify against issuer JWKS before the DB lock.
+    // Existing fst_ API tokens keep the existing path untouched.
+    let mut oidc_claims: Option<crate::oidc::Claims> = None;
+    if let Some(h) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = h.strip_prefix("Bearer ") {
+            let tok = tok.trim();
+            if !tok.starts_with("fst_") && tok.matches('.').count() == 2 {
+                let Some(oidc) = &state.oidc else {
+                    return err_resp(401, "unauthorized", "OIDC Bearer tokens not enabled");
+                };
+                match oidc.verify_jwt(tok, None) {
+                    Ok(c) => oidc_claims = Some(c),
+                    Err(e) => return err_resp(401, "unauthorized", &format!("OIDC token rejected: {}", e)),
+                }
+            }
+        }
+    }
+
     let conn = state.conn.lock().unwrap();
 
     if path == "/api/v1/auth/login" && *method == Method::POST {
@@ -1024,8 +1068,22 @@ fn handle(
     }
 
     // everything below requires authentication (deny by default, 8.5)
-    let Some(user) = auth::authenticate(&conn, headers) else {
-        return err_resp(401, "unauthorized", "authentication required");
+    let user = if let Some(claims) = &oidc_claims {
+        // Role re-synced from the token on every Bearer request, so a
+        // downgrade/disable in Molecule applies to the next call.
+        let oidc = state.oidc.as_ref().unwrap();
+        match crate::oidc::sync_user(&conn, &oidc.issuer, claims, false) {
+            Ok(mut u) => {
+                u.via = "oidc".into();
+                u
+            }
+            Err(e) => return err_resp(403, "forbidden", &e),
+        }
+    } else {
+        let Some(user) = auth::authenticate(&conn, headers) else {
+            return err_resp(401, "unauthorized", "authentication required");
+        };
+        user
     };
     if path == "/api/v1/auth/me" && *method == Method::GET {
         return resp(200, json!({"user": auth::user_json(&user), "csrf_token": user.csrf}));
@@ -1981,5 +2039,152 @@ fn deep_merge(base: &mut Value, overlay: &Value) {
             }
         }
         (b, o) => *b = o.clone(),
+    }
+}
+
+// ---------- OIDC relying party (SSO M6) ----------
+
+fn redirect_resp(location: &str, set_cookies: &[String]) -> Response {
+    let mut b = Response::builder().status(302).header("location", location);
+    for c in set_cookies {
+        b = b.header("set-cookie", c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let cookie = headers.get("cookie").and_then(|v| v.to_str().ok())?;
+    for part in cookie.split(';') {
+        if let Some(v) = part.trim().strip_prefix(&format!("{}=", name)) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn handle_oidc(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    query: &[(String, String)],
+    headers: &HeaderMap,
+) -> Response {
+    let Some(oidc) = &state.oidc else {
+        return err_resp(404, "not_found", "OIDC login not configured");
+    };
+    match (path, method) {
+        ("/auth/oidc/login", &Method::GET) => {
+            let discovery = match oidc.discovery() {
+                Ok(d) => d,
+                Err(e) => return err_resp(502, "oidc", &e),
+            };
+            let state_token = crate::oidc::random_token();
+            let nonce = crate::oidc::random_token();
+            let verifier = crate::oidc::random_token();
+            {
+                let mut pending = state.oidc_pending.lock().unwrap();
+                let now = util::now_unix();
+                pending.retain(|_, (_, _, exp)| *exp > now);
+                pending.insert(
+                    state_token.clone(),
+                    (nonce.clone(), verifier.clone(), now + 600),
+                );
+            }
+            let sep = if discovery.authorization_endpoint.contains('?') { "&" } else { "?" };
+            let url = format!(
+                "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+                discovery.authorization_endpoint,
+                sep,
+                crate::oidc::url_encode(&oidc.client_id),
+                crate::oidc::url_encode(&oidc.redirect_uri),
+                crate::oidc::url_encode("openid profile email"),
+                crate::oidc::url_encode(&state_token),
+                crate::oidc::url_encode(&nonce),
+                crate::oidc::pkce_challenge(&verifier),
+            );
+            redirect_resp(
+                &url,
+                &[format!(
+                    "forgesot_oidc_state={}; HttpOnly; SameSite=Lax; Path=/auth/oidc; Max-Age=600",
+                    state_token
+                )],
+            )
+        }
+        ("/auth/oidc/callback", &Method::GET) => {
+            if let Some(err) = qget(query, "error") {
+                return err_resp(401, "oidc", &format!("OIDC provider returned error: {}", err));
+            }
+            let (Some(code), Some(state_token)) = (qget(query, "code"), qget(query, "state"))
+            else {
+                return err_resp(400, "oidc", "callback requires code and state");
+            };
+            // State must match the browser-bound cookie AND a live,
+            // single-use pending flow (CSRF / login-confusion guard).
+            let cookie_state = cookie_value(headers, "forgesot_oidc_state").unwrap_or_default();
+            if !util::ct_eq(&cookie_state, state_token) {
+                return err_resp(401, "oidc", "OIDC state mismatch");
+            }
+            let pending = state.oidc_pending.lock().unwrap().remove(state_token);
+            let Some((nonce, verifier, exp)) = pending else {
+                return err_resp(401, "oidc", "OIDC state unknown or already used");
+            };
+            if exp <= util::now_unix() {
+                return err_resp(401, "oidc", "OIDC login flow expired; retry");
+            }
+            let id_token = match oidc.exchange_code(code, &verifier) {
+                Ok(t) => t,
+                Err(e) => return err_resp(401, "oidc", &e),
+            };
+            let claims = match oidc.verify_jwt(&id_token, Some(&nonce)) {
+                Ok(c) => c,
+                Err(e) => return err_resp(401, "oidc", &format!("id_token rejected: {}", e)),
+            };
+            let conn = state.conn.lock().unwrap();
+            let user = match crate::oidc::sync_user(&conn, &oidc.issuer, &claims, true) {
+                Ok(u) => u,
+                Err(e) => return err_resp(403, "forbidden", &e),
+            };
+            let (session, _csrf) =
+                auth::create_session(&conn, &user.id, user.read_only, true);
+            let clear_state =
+                "forgesot_oidc_state=; HttpOnly; SameSite=Lax; Path=/auth/oidc; Max-Age=0"
+                    .to_string();
+            let session_cookie = format!(
+                "forgesot_session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=43200",
+                session
+            );
+            if state.gui {
+                redirect_resp("/", &[session_cookie, clear_state])
+            } else {
+                let mut r = resp(200, json!({"user": auth::user_json(&user)}));
+                r.headers_mut()
+                    .insert("set-cookie", session_cookie.parse().unwrap());
+                r.headers_mut()
+                    .append("set-cookie", clear_state.parse().unwrap());
+                r
+            }
+        }
+        ("/auth/oidc/logout", &Method::GET) | ("/auth/oidc/logout", &Method::POST) => {
+            if let Some(v) = cookie_value(headers, "forgesot_session") {
+                let conn = state.conn.lock().unwrap();
+                let _ = conn.execute(
+                    "DELETE FROM _sessions WHERE token_hash=?1",
+                    params![util::sha256_hex(&v)],
+                );
+            }
+            let clear =
+                "forgesot_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0".to_string();
+            // RP-initiated logout when the provider advertises it. No
+            // id_token_hint: the id_token is never stored (documented
+            // limit; provider may show its own logout confirmation).
+            match oidc.discovery() {
+                Ok(d) => match d.end_session_endpoint {
+                    Some(ep) => redirect_resp(&ep, &[clear]),
+                    None => redirect_resp("/", &[clear]),
+                },
+                Err(_) => redirect_resp("/", &[clear]),
+            }
+        }
+        _ => err_resp(404, "not_found", "no such OIDC route"),
     }
 }

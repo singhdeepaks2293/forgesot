@@ -92,7 +92,9 @@ legend,details.fsec>summary{font-size:12px;font-weight:600;color:var(--muted);te
 <div id="login" class="card" style="display:none">
 <h2>Log in</h2><label>Username</label><input id="lu" autocomplete="username">
 <label>Password</label><input id="lp" type="password" autocomplete="current-password">
-<p><button id="loginbtn">Log in</button></p><p class="err" id="lerr"></p></div>
+<p><button id="loginbtn">Log in</button></p>
+<p id="oidcwrap" style="display:none"><a href="/auth/oidc/login"><button type="button">Login with Molecule</button></a></p>
+<p class="err" id="lerr"></p></div>
 <main id="app" style="display:none"><nav id="nav"></nav><section id="view"></section></main>
 <script>
 "use strict";
@@ -127,13 +129,16 @@ async function boot(){
     $("who").textContent=me.user.username+(me.user.is_superuser?" (admin)":"");
     $("logout").style.display="";$("login").style.display="none";$("app").style.display="flex";
     SCHEMA=await api("GET","/api/v1/schema");renderNav();dashboard();
-  }catch(e){$("login").style.display="block";$("app").style.display="none";}
+  }catch(e){$("login").style.display="block";$("app").style.display="none";
+    try{const cfg=await api("GET","/api/v1/auth/config");
+      if(cfg.oidc_enabled)$("oidcwrap").style.display="";}catch(_){}}
 }
 $("loginbtn").onclick=async()=>{try{
   const r=await api("POST","/api/v1/auth/login",{username:$("lu").value,password:$("lp").value});
   CSRF=r.csrf_token;boot();}catch(e){$("lerr").textContent=e.message;}};
 ["lu","lp"].forEach(id=>$(id).onkeydown=ev=>{if(ev.key==="Enter")$("loginbtn").click();});
-$("logout").onclick=async()=>{await api("POST","/api/v1/auth/logout",{});location.reload();};
+$("logout").onclick=async()=>{if(CUR&&CUR.oidc){location.href="/auth/oidc/logout";return;}
+  await api("POST","/api/v1/auth/logout",{});location.reload();};
 function renderNav(){
   const groups={};
   SCHEMA.entities.forEach(e=>{(groups[e.group]=groups[e.group]||[]).push(e);});

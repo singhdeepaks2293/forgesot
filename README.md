@@ -87,6 +87,55 @@ permissions, API tokens (SHA-256 hash stored, shown once, read-only flag
 enforced on every route), GUI session cookie + CSRF, login rate limiting.
 Secrets are **references only** (`secret_ref`) — secret values are never stored.
 
+### SSO: Molecule OIDC relying party (M6)
+
+Optional; local break-glass login always remains. Configure via env
+(secret from env only, never stored/logged):
+
+```sh
+MOLECULE_OIDC_ISSUER=https://molecule.example   # discovery at /.well-known/openid-configuration
+MOLECULE_OIDC_CLIENT_ID=forgesot                # default if unset
+MOLECULE_OIDC_CLIENT_SECRET=...                 # from your vault
+MOLECULE_OIDC_REDIRECT_URI=https://forgesot.example/auth/oidc/callback
+```
+
+All of issuer+secret+redirect must be set or OIDC stays disabled.
+Routes: `GET /auth/oidc/login` (authorization code + PKCE S256,
+state+nonce, browser-bound state cookie), `GET /auth/oidc/callback`
+(code exchange via `client_secret_post`, id_token verified against
+issuer JWKS: ES256 only, kid lookup with one JWKS refresh on unknown
+kid, iss/aud=`forgesot`/exp/nbf with 60s skew, nonce), `GET|POST
+/auth/oidc/logout` (local session deleted; redirects to the provider
+`end_session_endpoint` when advertised — no `id_token_hint`, the
+id_token is never stored, so the provider may show its own logout
+confirmation). The GUI shows **Login with Molecule** when configured
+(`GET /api/v1/auth/config`). OIDC sessions use the existing session
+cookie + CSRF mechanism. API calls may also send a Molecule
+`Authorization: Bearer <JWT>` (same JWKS/audience/expiry verification)
+alongside existing `fst_` API tokens.
+
+Role claim (`role`/`molecule_role` string or `roles` array; username
+from `preferred_username`/`username`/`sub`) maps onto existing RBAC:
+
+| Molecule role | ForgeSoT mapping |
+|---|---|
+| `admin` | shadow user `is_superuser=1` (existing bypass), group `sso-admins` |
+| `l3` | group `sso-l3`: view/add/change/delete on non-system entities, view-only on system entities (user/group/permission/api_token/…). ForgeSoT has no non-superuser admin tier, so l3 is data-admin, **not** superuser, and cannot manage users/groups/permissions/tokens |
+| `operator` | group `sso-operators`: view everywhere, add/change (no delete) on non-system entities |
+| `viewer`/`l1`/`l2` | group `sso-viewers`: view everywhere + read-only identity (mutations rejected on every route) |
+
+Shadow users are provisioned by username with **no local password**,
+bound to issuer+subject. Role is re-synced on every login and every
+Bearer request: a downgrade replaces superuser/group immediately and
+login revokes all prior sessions; unknown/missing role or a disabled
+claim (`disabled`/`enabled=false`/`active=false`) deactivates the
+shadow and revokes its sessions. An OIDC username colliding with a
+local password (break-glass) account or a different subject is
+refused, never merged. `sso-*` group permissions are managed and
+reset to the mapping on each sync — do not hand-edit them. Verified
+against a fake OIDC/JWKS provider in `tests/oidc.rs`; not yet verified
+against a live Molecule issuer.
+
 ## How it works
 
 Every entity is declared **once** in `src/registry.rs` (name, fields with
@@ -119,7 +168,8 @@ tokens, changelog/journal/attachments, field provenance.
 | M4 rack elevation / cable trace / Ansible+Nornir inventory / CSV import-export / component template instantiation | ✅ implemented + tested (see below) |
 | M5 hardening: object-level RBAC constraints, load test (10k devices/100k IPs), backup/restore drill, Dockerfile, release packaging | ✅ implemented + tested (Dockerfile/compose syntax-inspected only — no Docker in authoring env; see below) |
 | GUI style + field audit | ✅ VireoNet/Breeze-style minimal UI; every writable field editable via API + GUI form, read-only/computed shown disabled (automated audit test) |
-| GraphQL, OIDC/LDAP, jobs/automation, branching, Postgres, HA | ❌ explicitly gated / non-goals |
+| SSO M6 Molecule OIDC relying party (ES256, PKCE, role sync, Bearer JWT) | ✅ implemented + fake-provider tested (live Molecule issuer unverified) |
+| GraphQL, LDAP, jobs/automation, branching, Postgres, HA | ❌ explicitly gated / non-goals |
 | UUID storage | ⚠️ deliberate deviation kept: UUIDv7-layout TEXT ids (plan said BLOB(16)); migrating every table/FK/polymorphic ref + API/GUI/import-export was judged unsafe for M5 — revisit with a dedicated migration |
 | Component templates | ✅ device creation auto-instantiates components from device-type templates (see below) |
 
@@ -242,7 +292,10 @@ cargo test    # 26 integration tests: auth deny, read-only token, 409 stale,
               # status/OpenAPI auth, cluster-group config context,
               # bulk/CSV superuser guard, cascade-delete message, CSV
               # upsert, dynamic-group filter validation, JSON
-              # export/import with circular references)
+              # export/import with circular references),
+              # + tests/oidc.rs fake Molecule OIDC/JWKS (roles, expired,
+              # wrong aud/nonce/state, unknown kid, downgrade/disable,
+              # break-glass, Bearer JWT read-only)
 ```
 
 ## Docs

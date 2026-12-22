@@ -4,6 +4,7 @@ pub mod db;
 pub mod extras;
 pub mod gui;
 pub mod ipam;
+pub mod oidc;
 pub mod rbac;
 pub mod registry;
 pub mod util;

@@ -19,12 +19,14 @@ sha2 = "0.10"
 argon2 = "0.5"
 hex = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 [profile.release]
 opt-level = 2
 strip = true
 
 [dev-dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 axum = "0.7"

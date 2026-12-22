@@ -11,8 +11,9 @@ pub struct AuthUser {
     pub username: String,
     pub is_superuser: bool,
     pub read_only: bool,
-    pub via: String, // token | session
+    pub via: String, // token | session | oidc (Bearer JWT)
     pub csrf: Option<String>,
+    pub oidc: bool,
 }
 
 fn user_by_id(conn: &Connection, id: &str) -> Option<AuthUser> {
@@ -28,6 +29,7 @@ fn user_by_id(conn: &Connection, id: &str) -> Option<AuthUser> {
         read_only: false,
         via: String::new(),
         csrf: None,
+        oidc: false,
     })
 }
 
@@ -49,18 +51,20 @@ pub fn authenticate(conn: &Connection, headers: &HeaderMap) -> Option<AuthUser> 
         for part in cookie.split(';') {
             if let Some(v) = part.trim().strip_prefix("forgesot_session=") {
                 let hash = util::sha256_hex(v);
-                let row: Option<(String, String, i64)> = conn
+                let row: Option<(String, String, i64, i64, i64)> = conn
                     .query_row(
-                        "SELECT user_id, csrf, expires_at FROM _sessions WHERE token_hash=?1",
+                        "SELECT user_id, csrf, expires_at, read_only, oidc FROM _sessions WHERE token_hash=?1",
                         params![hash],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .ok();
-                if let Some((uid, csrf, exp)) = row {
+                if let Some((uid, csrf, exp, read_only, oidc)) = row {
                     if exp > util::now_unix() {
                         if let Some(mut u) = user_by_id(conn, &uid) {
                             u.via = "session".into();
                             u.csrf = Some(csrf);
+                            u.read_only = read_only != 0;
+                            u.oidc = oidc != 0;
                             return Some(u);
                         }
                     }
@@ -140,17 +144,7 @@ pub fn login(
         return None;
     }
     let user = user_by_id(conn, &uid)?;
-    let session = hex::encode(&util::random_bytes(32));
-    let csrf = hex::encode(&util::random_bytes(16));
-    let _ = conn.execute(
-        "INSERT INTO _sessions(token_hash,user_id,csrf,expires_at) VALUES(?1,?2,?3,?4)",
-        params![
-            util::sha256_hex(&session),
-            uid,
-            csrf,
-            util::now_unix() + 12 * 3600
-        ],
-    );
+    let (session, csrf) = create_session(conn, &uid, false, false);
     let _ = conn.execute(
         "UPDATE user SET last_login=?1 WHERE id=?2",
         params![util::now_iso(), uid],
@@ -161,9 +155,28 @@ pub fn login(
     Some((u, session, csrf))
 }
 
+/// Existing session mechanism, shared by local break-glass login and
+/// OIDC callback. Returns (session token for the cookie, CSRF token).
+pub fn create_session(conn: &Connection, uid: &str, read_only: bool, oidc: bool) -> (String, String) {
+    let session = hex::encode(&util::random_bytes(32));
+    let csrf = hex::encode(&util::random_bytes(16));
+    let _ = conn.execute(
+        "INSERT INTO _sessions(token_hash,user_id,csrf,expires_at,read_only,oidc) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            util::sha256_hex(&session),
+            uid,
+            csrf,
+            util::now_unix() + 12 * 3600,
+            read_only as i64,
+            oidc as i64
+        ],
+    );
+    (session, csrf)
+}
+
 pub fn user_json(u: &AuthUser) -> Value {
     serde_json::json!({
         "id": u.id, "username": u.username,
-        "is_superuser": u.is_superuser, "read_only": u.read_only, "via": u.via
+        "is_superuser": u.is_superuser, "read_only": u.read_only, "via": u.via, "oidc": u.oidc
     })
 }

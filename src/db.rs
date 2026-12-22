@@ -7,7 +7,7 @@ pub type Res<T> = Result<T, String>;
 
 pub fn hidden_columns(name: &str) -> Vec<(&'static str, &'static str)> {
     match name {
-        "user" => vec![("password_hash", "TEXT")],
+        "user" => vec![("password_hash", "TEXT"), ("oidc_identity", "TEXT")],
         "api_token" => vec![("token_hash", "TEXT")],
         "prefix" | "ip_address" => vec![
             ("_family", "INTEGER"),
@@ -157,6 +157,31 @@ pub fn migrate(conn: &Connection) -> Res<()> {
             conn.execute_batch(&s).map_err(|err| format!("{}: {}", s, err))?;
         }
     }
+    // Additive columns for DBs created before SSO M6 (idempotent).
+    for (table, col, decl) in [
+        ("user", "oidc_identity", "TEXT"),
+        ("_sessions", "read_only", "INTEGER NOT NULL DEFAULT 0"),
+        ("_sessions", "oidc", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let cols: Vec<String> = conn
+            .prepare(&format!("PRAGMA table_info(\"{}\")", table))
+            .map_err(|e| e.to_string())?
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}",
+                table, col, decl
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_oidc_identity ON user(oidc_identity) WHERE oidc_identity IS NOT NULL",
+    )
+    .map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT OR IGNORE INTO _migrations(version,applied_at) VALUES(1,?1)",
         params![util::now_iso()],
