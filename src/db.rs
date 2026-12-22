@@ -144,6 +144,125 @@ pub fn open(path: &str) -> Res<Connection> {
     Ok(conn)
 }
 
+/// Username reserved for the Molecule OIDC shadow superuser. A local
+/// password account must never keep this name: it would collide with
+/// (and block) the Molecule `admin` SSO login.
+pub const RESERVED_OIDC_ADMIN_USERNAME: &str = "admin";
+/// Local break-glass name the legacy local `admin` account is renamed
+/// to (and that bootstrap creates when `admin` is requested).
+pub const BREAKGLASS_ADMIN_USERNAME: &str = "breakglass-admin";
+
+/// Effective local username for bootstrap: requesting `admin` (any
+/// case) creates `breakglass-admin` instead, reserving `admin` for
+/// the Molecule OIDC shadow user. Any other name is used as given.
+pub fn effective_bootstrap_username(requested: &str) -> &str {
+    if requested.trim().eq_ignore_ascii_case(RESERVED_OIDC_ADMIN_USERNAME) {
+        BREAKGLASS_ADMIN_USERNAME
+    } else {
+        requested
+    }
+}
+
+/// Rename a legacy local password account named `admin` (case-
+/// insensitive, `oidc_identity` NULL) to `breakglass-admin`, in place:
+/// id, password_hash, groups, sessions and API tokens (all keyed by
+/// user id) are preserved, so the same password keeps working under
+/// the new name and Molecule OIDC `admin` can provision its own
+/// separate password-less shadow superuser. Idempotent: no such
+/// account (fresh DB, already renamed, or `admin` is already an OIDC
+/// shadow) is a no-op. Fails loudly — merging/deleting nothing — if
+/// `breakglass-admin` already exists as a different account, or if
+/// several case variants of local `admin` exist. Returns true when a
+/// rename happened. Runs from `migrate` (init/serve/import paths)
+/// and defensively from OIDC `sync_user` before its collision check.
+pub fn migrate_local_admin_to_breakglass(conn: &Connection) -> Res<bool> {
+    // Savepoint so the check-then-rename is atomic whether or not the
+    // caller already holds a transaction.
+    conn.execute_batch("SAVEPOINT migrate_local_admin")
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Res<bool> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, username FROM user \
+                 WHERE lower(username)=lower(?1) \
+                   AND oidc_identity IS NULL \
+                   AND password_hash IS NOT NULL AND password_hash<>''",
+            )
+            .map_err(|e| e.to_string())?;
+        let sources: Vec<(String, String)> = stmt
+            .query_map(params![RESERVED_OIDC_ADMIN_USERNAME], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        if sources.is_empty() {
+            return Ok(false);
+        }
+        if sources.len() > 1 {
+            let names: Vec<&str> = sources.iter().map(|(_, u)| u.as_str()).collect();
+            return Err(format!(
+                "multiple local password accounts match the reserved OIDC username \
+                 '{}' case-insensitively ({}); refusing to merge or rename any of \
+                 them — resolve manually, then restart",
+                RESERVED_OIDC_ADMIN_USERNAME,
+                names.join(", ")
+            ));
+        }
+        let (uid, old_name) = &sources[0];
+        let target: Option<String> = conn
+            .query_row(
+                "SELECT username FROM user WHERE lower(username)=lower(?1) AND id<>?2",
+                params![BREAKGLASS_ADMIN_USERNAME, uid],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(existing) = target {
+            return Err(format!(
+                "cannot rename local password account '{}' to '{}': username '{}' \
+                 already exists as a different account; refusing to merge or \
+                 delete either account — resolve manually, then restart",
+                old_name, BREAKGLASS_ADMIN_USERNAME, existing
+            ));
+        }
+        let changed = conn
+            .execute(
+                "UPDATE user SET username=?1, updated=?2, version=version+1 \
+                 WHERE id=?3 AND lower(username)=lower(?4) \
+                   AND oidc_identity IS NULL \
+                   AND password_hash IS NOT NULL AND password_hash<>''",
+                params![
+                    BREAKGLASS_ADMIN_USERNAME,
+                    util::now_iso(),
+                    uid,
+                    RESERVED_OIDC_ADMIN_USERNAME
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!(
+                "renaming local password account '{}' to '{}' changed {} rows; \
+                 refusing to continue",
+                old_name, BREAKGLASS_ADMIN_USERNAME, changed
+            ));
+        }
+        Ok(true)
+    })();
+    match result {
+        Ok(renamed) => {
+            conn.execute_batch("RELEASE migrate_local_admin")
+                .map_err(|e| e.to_string())?;
+            Ok(renamed)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO migrate_local_admin");
+            let _ = conn.execute_batch("RELEASE migrate_local_admin");
+            Err(e)
+        }
+    }
+}
+
 pub fn migrate(conn: &Connection) -> Res<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS _migrations(version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -182,6 +301,11 @@ pub fn migrate(conn: &Connection) -> Res<()> {
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_oidc_identity ON user(oidc_identity) WHERE oidc_identity IS NOT NULL",
     )
     .map_err(|e| e.to_string())?;
+    // Reserve `admin` for the Molecule OIDC shadow superuser: rename a
+    // legacy local password `admin` to `breakglass-admin` (idempotent;
+    // fails loudly if that name is already a different account). This
+    // covers init_db, serve and import, which all run migrate.
+    migrate_local_admin_to_breakglass(conn)?;
     conn.execute(
         "INSERT OR IGNORE INTO _migrations(version,applied_at) VALUES(1,?1)",
         params![util::now_iso()],

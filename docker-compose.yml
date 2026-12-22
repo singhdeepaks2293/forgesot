@@ -3,6 +3,8 @@
 #   docker compose --profile api up -d     # API-only on :8081
 # Set admin credentials in the environment (or a local .env, never commit):
 #   FORGESOT_ADMIN_USER=admin FORGESOT_ADMIN_PASSWORD=<strong-password>
+# (`admin` is reserved for Molecule OIDC; bootstrap creates the local
+#  break-glass user `breakglass-admin` — log in locally with that name.)
 services:
   forgesot-gui:
     profiles: ["gui"]

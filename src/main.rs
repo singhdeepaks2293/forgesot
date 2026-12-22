@@ -15,7 +15,9 @@ fn usage() -> String {
      forgesot import --db <path> --in <file.json>\n  \
      forgesot export-audit --db <path> --out <file.jsonl>\n\n\
      init reads FORGESOT_ADMIN_USER / FORGESOT_ADMIN_PASSWORD from the environment\n\
-     (never a default password). Serve refuses non-loopback binds without\n\
+     (never a default password; user 'admin' is reserved for Molecule OIDC,\n\
+     so it creates the local break-glass user 'breakglass-admin' instead).\n\
+     Serve refuses non-loopback binds without\n\
      --insecure-http (terminate TLS in front, or acknowledge plain HTTP)."
         .to_string()
 }
@@ -134,7 +136,18 @@ fn cmd_init(db_path: &str) -> Result<String, String> {
     ) {
         (Ok(user), Ok(pass)) => {
             if forgesot::bootstrap_admin(&conn, &user, &pass)? {
-                msg.push_str(&format!("\ncreated admin user '{}'", user));
+                // `admin` is reserved for Molecule OIDC; bootstrap
+                // creates `breakglass-admin` instead — say so plainly.
+                let effective = db::effective_bootstrap_username(&user);
+                if effective != user {
+                    msg.push_str(&format!(
+                        "\ncreated admin user '{}' (requested '{}' is reserved for Molecule OIDC; \
+                         log in locally as '{}')",
+                        effective, user, effective
+                    ));
+                } else {
+                    msg.push_str(&format!("\ncreated admin user '{}'", effective));
+                }
             } else {
                 msg.push_str("\nusers already exist; admin bootstrap skipped");
             }
@@ -169,7 +182,7 @@ fn cmd_serve(db_path: &str, opts: &HashMap<String, String>, flags: &[String]) ->
     }
     let _lock = acquire_lock(db_path)?;
     let conn = db::open(db_path)?;
-    db::migrate(&conn)?; // additive migrations (e.g. SSO M6 columns) before drift check
+    db::migrate(&conn)?; // additive migrations (SSO M6 columns; local `admin` -> `breakglass-admin`) before drift check
     db::drift_check(&conn)?; // refuse to serve on drift (8.4)
     if let Ok(issuer) = std::env::var("MOLECULE_OIDC_ISSUER") {
         if !issuer.trim().is_empty() {

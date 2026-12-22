@@ -179,15 +179,74 @@ fn start_fake() -> Fake {
 struct Server {
     port: u16,
     fake: Fake,
+    db_path: String,
+}
+
+/// Legacy local password `admin` seeded directly (bootstrap now
+/// reserves `admin` for OIDC and creates `breakglass-admin`), with a
+/// live session + API token that must survive the rename.
+struct LegacyAdmin {
+    id: String,
+    password_hash: String,
+    group_ids: String,
+    session_cookie: String,
+    api_token: String,
 }
 
 fn start() -> Server {
+    start_inner(false).0
+}
+
+fn start_with_legacy_admin() -> (Server, LegacyAdmin) {
+    let (srv, legacy) = start_inner(true);
+    (srv, legacy.expect("legacy admin seeded"))
+}
+
+fn start_inner(legacy_admin: bool) -> (Server, Option<LegacyAdmin>) {
     let fake = start_fake();
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let path = format!("/tmp/forgesot-oidc-test-{}-{}.db", std::process::id(), n);
     let _ = std::fs::remove_file(&path);
     let conn = forgesot::init_db(&path).unwrap();
-    forgesot::bootstrap_admin(&conn, "breakglass", "breakglasspass123").unwrap();
+    let legacy = if legacy_admin {
+        let admins: String = conn
+            .query_row("SELECT id FROM \"group\" WHERE name='admins'", [], |r| r.get(0))
+            .unwrap();
+        let id = forgesot::util::new_uuid();
+        let password_hash = forgesot::util::hash_password("oldadminpass123");
+        let group_ids = json!([admins]).to_string();
+        conn.execute(
+            "INSERT INTO user(id,created,updated,version,username,email,password_hash,\
+             is_active,is_superuser,group_ids,oidc_identity) \
+             VALUES(?1,?2,?2,1,'admin',NULL,?3,1,1,?4,NULL)",
+            rusqlite::params![id, forgesot::util::now_iso(), password_hash, group_ids],
+        )
+        .unwrap();
+        let (session, _csrf) = forgesot::auth::create_session(&conn, &id, false, false);
+        let (full, prefix, hash) = forgesot::auth::make_token();
+        conn.execute(
+            "INSERT INTO api_token(id,created,updated,version,user_id,name,prefix,token_hash,read_only) \
+             VALUES(?1,?2,?2,1,?3,'legacy',?4,?5,0)",
+            rusqlite::params![
+                forgesot::util::new_uuid(),
+                forgesot::util::now_iso(),
+                id,
+                prefix,
+                hash
+            ],
+        )
+        .unwrap();
+        Some(LegacyAdmin {
+            id,
+            password_hash,
+            group_ids,
+            session_cookie: format!("forgesot_session={}", session),
+            api_token: full,
+        })
+    } else {
+        forgesot::bootstrap_admin(&conn, "breakglass", "breakglasspass123").unwrap();
+        None
+    };
     let oidc = forgesot::oidc::Oidc::new(
         &fake.base,
         "forgesot",
@@ -206,7 +265,14 @@ fn start() -> Server {
         });
     });
     std::thread::sleep(std::time::Duration::from_millis(150));
-    Server { port, fake }
+    (
+        Server {
+            port,
+            fake,
+            db_path: path,
+        },
+        legacy,
+    )
 }
 
 impl Server {
@@ -601,4 +667,241 @@ fn oidc_bearer_jwt_api() {
     assert_eq!(loc, format!("{}/logout", srv.fake.base));
     let (st, _) = srv.me(&cookie);
     assert_eq!(st, 401, "session deleted on OIDC logout");
+}
+
+#[test]
+fn oidc_admin_collision_migrates_local_admin_to_breakglass_admin() {
+    let (srv, legacy) = start_with_legacy_admin();
+
+    // Before SSO: the legacy local `admin` password login works.
+    let (st, _, body) = srv.req(
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(json!({"username": "admin", "password": "oldadminpass123"})),
+    );
+    assert_eq!(st, 200, "legacy local admin login: {}", body);
+
+    // Molecule OIDC `admin` (role admin) must NOT be refused or merged
+    // into the local account: the local account is renamed to
+    // `breakglass-admin` and a separate shadow superuser is created.
+    let (st, hdrs, body) = srv.login(srv.claims("admin", "admin"));
+    assert_eq!(st, 302, "OIDC admin callback: {}", body);
+    let cookie = Server::session_cookie(&hdrs);
+    let (st, me) = srv.me(&cookie);
+    assert_eq!(st, 200, "{}", me);
+    assert_eq!(me["user"]["username"], "admin");
+    assert_eq!(me["user"]["is_superuser"], true, "admin role maps to superuser");
+    assert_eq!(me["user"]["oidc"], true);
+    assert_eq!(me["user"]["read_only"], false);
+    assert_ne!(
+        me["user"]["id"].as_str().unwrap(),
+        legacy.id,
+        "OIDC shadow must be a separate account from the local break-glass one"
+    );
+
+    // Local login now works as breakglass-admin with the SAME password,
+    // same account id; local login as `admin` with the old password
+    // fails (the shadow has no local password).
+    let (st, hdrs, body) = srv.req(
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(json!({"username": "breakglass-admin", "password": "oldadminpass123"})),
+    );
+    assert_eq!(st, 200, "breakglass-admin local login: {}", body);
+    let cookie = Server::session_cookie(&hdrs);
+    let (st, me) = srv.me(&cookie);
+    assert_eq!(st, 200);
+    assert_eq!(me["user"]["username"], "breakglass-admin");
+    assert_eq!(me["user"]["id"], legacy.id);
+    assert_eq!(me["user"]["is_superuser"], true);
+    assert_eq!(me["user"]["oidc"], false);
+    let (st, _, _) = srv.req(
+        "POST",
+        "/api/v1/auth/login",
+        &[],
+        Some(json!({"username": "admin", "password": "oldadminpass123"})),
+    );
+    assert_eq!(st, 401, "old password must not log in as OIDC admin");
+
+    // Pre-rename session and API token (keyed by user id) still work
+    // and now resolve to breakglass-admin.
+    let (st, me) = srv.me(&legacy.session_cookie);
+    assert_eq!(st, 200, "pre-rename session preserved: {}", me);
+    assert_eq!(me["user"]["username"], "breakglass-admin");
+    assert_eq!(me["user"]["id"], legacy.id);
+    let auth = format!("Token {}", legacy.api_token);
+    let (st, _, body) = srv.req("GET", "/api/v1/auth/me", &[("authorization", &auth)], None);
+    assert_eq!(st, 200, "pre-rename API token preserved: {}", body);
+    let me: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(me["user"]["username"], "breakglass-admin");
+    assert_eq!(me["user"]["id"], legacy.id);
+
+    // DB truth: break-glass row kept id/password_hash/groups and has no
+    // OIDC marker; shadow `admin` has no password, is bound to the
+    // issuer+subject, superuser, in sso-admins.
+    let conn = forgesot::db::open(&srv.db_path).unwrap();
+    let (id, hash, groups, marker): (String, Option<String>, Option<String>, Option<String>) =
+        conn.query_row(
+            "SELECT id, password_hash, group_ids, oidc_identity FROM user \
+             WHERE username='breakglass-admin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(id, legacy.id);
+    assert_eq!(hash.as_deref(), Some(legacy.password_hash.as_str()));
+    assert_eq!(groups.as_deref(), Some(legacy.group_ids.as_str()));
+    assert_eq!(marker, None);
+    let (shadow_id, shadow_hash, shadow_marker, shadow_super, shadow_groups): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT id, password_hash, oidc_identity, is_superuser, group_ids FROM user \
+             WHERE username='admin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_ne!(shadow_id, legacy.id);
+    assert_eq!(shadow_hash, None, "shadow must have no local password");
+    assert!(shadow_marker.is_some(), "shadow bound to issuer+subject");
+    assert_eq!(shadow_super, 1);
+    let sso_admins: String = conn
+        .query_row("SELECT id FROM \"group\" WHERE name='sso-admins'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(shadow_groups.as_deref(), Some(json!([sso_admins]).to_string().as_str()));
+
+    // Idempotent: migrating again changes nothing.
+    forgesot::db::migrate(&conn).unwrap();
+    forgesot::db::migrate(&conn).unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT username FROM user ORDER BY username")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, vec!["admin".to_string(), "breakglass-admin".to_string()]);
+}
+
+fn temp_db(tag: &str) -> String {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = format!("/tmp/forgesot-oidc-{}-{}-{}.db", tag, std::process::id(), n);
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+fn seed_local_user(conn: &rusqlite::Connection, username: &str, password: &str) -> String {
+    let id = forgesot::util::new_uuid();
+    conn.execute(
+        "INSERT INTO user(id,created,updated,version,username,password_hash,\
+         is_active,is_superuser,oidc_identity) VALUES(?1,?2,?2,1,?3,?4,1,1,NULL)",
+        rusqlite::params![
+            id,
+            forgesot::util::now_iso(),
+            username,
+            forgesot::util::hash_password(password)
+        ],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn admin_collision_conflict_bootstrap_and_case_insensitive_migration() {
+    // Conflict: breakglass-admin already exists as a different account
+    // -> migrate and OIDC sync fail loudly, neither account touched.
+    let path = temp_db("conflict");
+    let conn = forgesot::init_db(&path).unwrap();
+    let admin_id = seed_local_user(&conn, "admin", "oldadminpass123");
+    let bg_id = seed_local_user(&conn, "breakglass-admin", "otherpass12345");
+    let err = forgesot::db::migrate(&conn).unwrap_err();
+    assert!(err.contains("breakglass-admin"), "loud conflict: {}", err);
+    assert!(err.contains("refusing to merge"), "loud conflict: {}", err);
+    let claims = forgesot::oidc::Claims {
+        sub: "sub-admin".into(),
+        username: "admin".into(),
+        email: None,
+        role: Some(forgesot::oidc::Role::Admin),
+        disabled: false,
+    };
+    let err = forgesot::oidc::sync_user(&conn, "https://molecule.example", &claims, true)
+        .unwrap_err();
+    assert!(err.contains("breakglass-admin"), "sync conflict: {}", err);
+    let rows: Vec<(String, String)> = conn
+        .prepare("SELECT id, username FROM user ORDER BY username")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (admin_id.clone(), "admin".to_string()),
+            (bg_id, "breakglass-admin".to_string())
+        ],
+        "conflict must not merge/delete/rename either account"
+    );
+    // Both local logins still work under their original names.
+    assert!(forgesot::auth::login(&conn, "admin", "oldadminpass123").is_some());
+    assert!(forgesot::auth::login(&conn, "breakglass-admin", "otherpass12345").is_some());
+    drop(conn);
+
+    // Case-insensitive source: local `AdMiN` renames on init_db/migrate
+    // (serve path), id preserved, second run is a no-op. An existing
+    // OIDC shadow `admin` is never renamed.
+    let path = temp_db("case");
+    let conn = forgesot::init_db(&path).unwrap();
+    let id = seed_local_user(&conn, "AdMiN", "oldadminpass123");
+    drop(conn);
+    let conn = forgesot::init_db(&path).unwrap();
+    let (uid, name): (String, String) = conn
+        .query_row("SELECT id, username FROM user", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!((uid.as_str(), name.as_str()), (id.as_str(), "breakglass-admin"));
+    forgesot::db::migrate(&conn).unwrap();
+    assert!(forgesot::auth::login(&conn, "breakglass-admin", "oldadminpass123").is_some());
+    assert!(forgesot::auth::login(&conn, "AdMiN", "oldadminpass123").is_none());
+    drop(conn);
+
+    let path = temp_db("shadow");
+    let conn = forgesot::init_db(&path).unwrap();
+    conn.execute(
+        "INSERT INTO user(id,created,updated,version,username,password_hash,\
+         is_active,is_superuser,oidc_identity) \
+         VALUES(?1,?2,?2,1,'admin',NULL,1,1,'https://molecule.example\nsub-admin')",
+        rusqlite::params![forgesot::util::new_uuid(), forgesot::util::now_iso()],
+    )
+    .unwrap();
+    forgesot::db::migrate(&conn).unwrap();
+    let name: String = conn
+        .query_row("SELECT username FROM user", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "admin", "OIDC shadow admin must not be renamed");
+    drop(conn);
+
+    // Bootstrap reserves `admin`: requesting it (any case) creates
+    // breakglass-admin; that name logs in locally, `admin` does not.
+    let path = temp_db("bootstrap");
+    let conn = forgesot::init_db(&path).unwrap();
+    assert!(forgesot::bootstrap_admin(&conn, "Admin", "bootpass12345").unwrap());
+    let names: Vec<String> = conn
+        .prepare("SELECT username FROM user")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, vec!["breakglass-admin".to_string()]);
+    assert!(forgesot::auth::login(&conn, "breakglass-admin", "bootpass12345").is_some());
+    assert!(forgesot::auth::login(&conn, "admin", "bootpass12345").is_none());
+    // Second bootstrap is still a no-op (users exist).
+    assert!(!forgesot::bootstrap_admin(&conn, "admin", "bootpass12345").unwrap());
 }

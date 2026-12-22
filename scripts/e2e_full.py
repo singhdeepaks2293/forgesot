@@ -81,7 +81,7 @@ class Server:
             time.sleep(0.1)
         else: raise RuntimeError("server did not start")
         self.client = c
-        st, v, hdrs = c.req("POST", "/api/v1/auth/login", {"username": "admin", "password": ADMIN_PW}, token=None)
+        st, v, hdrs = c.req("POST", "/api/v1/auth/login", {"username": "breakglass-admin", "password": ADMIN_PW}, token=None)
         assert st == 200, (st, v)
         c.cookie = (hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or "").split(";")[0]; c.csrf = v["csrf_token"]
         # admin API token for bulk of work
@@ -1195,9 +1195,9 @@ ctx.window=ctx; vm.createContext(ctx);
   const found=await ctx.api('GET','/api/v1/tenants?slug=gui-created-tenant');
   out.formCreate=found.count===1; out.formCreateId=found.results[0]&&found.results[0].id;
   // login via GUI controls
-  document.getElementById('lu').value='admin'; document.getElementById('lp').value=process.argv[6];
+  document.getElementById('lu').value='breakglass-admin'; document.getElementById('lp').value=process.argv[6];
   await document.getElementById('loginbtn').onclick(); await new Promise(r=>setTimeout(r,500));
-  out.login=els['who'].textContent.includes('admin');
+  out.login=els['who'].textContent.includes('breakglass-admin');
   console.log(JSON.stringify(out));
 })().catch(e=>{console.log(JSON.stringify({fatal:e.message,stack:e.stack}));});
 '''

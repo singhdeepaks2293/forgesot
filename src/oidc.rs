@@ -30,7 +30,16 @@
 //! prior sessions, so it takes effect immediately. Unknown/missing role
 //! or a disabled claim deactivates the shadow and revokes its sessions.
 //! An OIDC username colliding with a local password account (break-glass)
-//! or a different subject is refused, never merged/overwritten.
+//! or a different subject is refused, never merged/overwritten — with
+//! one reserved-name exception: `admin` belongs to the Molecule OIDC
+//! shadow superuser, so a legacy local password account named `admin`
+//! (any case) is first renamed in place to `breakglass-admin`
+//! (`db::migrate_local_admin_to_breakglass`, run on migrate/init/serve
+//! and defensively in `sync_user`), preserving its id, password,
+//! groups, sessions and tokens. Bootstrap likewise creates
+//! `breakglass-admin` when `admin` is requested. If `breakglass-admin`
+//! already exists as a different account the rename fails loudly and
+//! nothing is merged or deleted.
 
 use crate::auth::AuthUser;
 use crate::registry::registry;
@@ -555,6 +564,13 @@ pub fn sync_user(
     claims: &Claims,
     login: bool,
 ) -> Result<AuthUser, String> {
+    // Defensive reserved-name migration before the collision check
+    // below: a legacy local password `admin` becomes `breakglass-admin`
+    // so Molecule OIDC `admin` provisions its own shadow superuser
+    // instead of being refused. A `breakglass-admin` name conflict
+    // fails loudly here (never merged/deleted). Every other local
+    // password-account collision is still refused below.
+    crate::db::migrate_local_admin_to_breakglass(conn)?;
     let identity = format!("{}\n{}", issuer.trim_end_matches('/'), claims.sub);
     let existing: Option<(String, Option<String>, Option<String>)> = conn
         .query_row(

@@ -38,7 +38,7 @@ def main():
     db = os.path.join(tmp, "load.db")
     env = dict(os.environ, FORGESOT_ADMIN_USER="admin", FORGESOT_ADMIN_PASSWORD="loadpass12345")
     subprocess.run([BIN, "init", "--db", db], env=env, check=True, capture_output=True)
-    out = subprocess.run([BIN, "token", "create", "--db", db, "--user", "admin", "--name", "load"],
+    out = subprocess.run([BIN, "token", "create", "--db", db, "--user", "breakglass-admin", "--name", "load"],
                          check=True, capture_output=True, text=True).stdout
     token = out.strip().rsplit(" ", 1)[-1]
     srv = subprocess.Popen([BIN, "serve", "--api-only", "--bind", f"127.0.0.1:{PORT}", "--db", db],

@@ -21,7 +21,9 @@ Automation tools consume its REST API.
 ```sh
 cargo build --release          # binary: target/release/forgesot
 
-# 1. Initialize (admin from env — never a default password)
+# 1. Initialize (admin from env — never a default password).
+#    `admin` is reserved for Molecule OIDC, so this creates the local
+#    break-glass user `breakglass-admin` (log in locally with that name).
 FORGESOT_ADMIN_USER=admin FORGESOT_ADMIN_PASSWORD='change-me-please' \
   ./target/release/forgesot init --db forgesot.db
 
@@ -32,8 +34,8 @@ FORGESOT_ADMIN_USER=admin FORGESOT_ADMIN_PASSWORD='change-me-please' \
 ./target/release/forgesot serve --with-gui --bind 127.0.0.1:8080 --db forgesot.db
 
 # 3. Create an API token (shown once)
-./target/release/forgesot token create --db forgesot.db --user admin --name automation
-./target/release/forgesot token create --db forgesot.db --user admin --name readonly --read-only
+./target/release/forgesot token create --db forgesot.db --user breakglass-admin --name automation
+./target/release/forgesot token create --db forgesot.db --user breakglass-admin --name readonly --read-only
 ```
 
 Non-loopback binds refuse plain HTTP unless you pass `--insecure-http`
@@ -131,7 +133,19 @@ login revokes all prior sessions; unknown/missing role or a disabled
 claim (`disabled`/`enabled=false`/`active=false`) deactivates the
 shadow and revokes its sessions. An OIDC username colliding with a
 local password (break-glass) account or a different subject is
-refused, never merged. `sso-*` group permissions are managed and
+refused, never merged — with one reserved-name exception: `admin`
+belongs to the Molecule OIDC shadow superuser. A pre-existing local
+password account named `admin` (any case, no OIDC marker) is renamed
+in place to `breakglass-admin` on `init`/`serve` migration (and
+defensively on OIDC sync), preserving its id, password, groups,
+sessions and API tokens; afterwards the same password logs in
+locally as `breakglass-admin`, `admin` with that password fails, and
+Molecule OIDC `admin` provisions its own separate password-less
+shadow superuser. Bootstrap likewise creates `breakglass-admin`
+when `FORGESOT_ADMIN_USER=admin`. If `breakglass-admin` already
+exists as a different account, startup/OIDC sync fails loudly and
+nothing is merged or deleted — resolve the name clash manually.
+`sso-*` group permissions are managed and
 reset to the mapping on each sync — do not hand-edit them. Verified
 against a fake OIDC/JWKS provider in `tests/oidc.rs`; not yet verified
 against a live Molecule issuer.

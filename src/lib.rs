@@ -23,11 +23,19 @@ pub fn init_db(path: &str) -> Result<Connection, String> {
 }
 
 /// Create the bootstrap admin if no users exist. Password comes from the
-/// caller (env); never a default, never logged.
+/// caller (env); never a default, never logged. Requesting `admin`
+/// (any case) creates `breakglass-admin` instead: `admin` is reserved
+/// for the Molecule OIDC shadow superuser, so the local break-glass
+/// account must not collide with it (see
+/// `db::migrate_local_admin_to_breakglass` for pre-existing DBs).
 pub fn bootstrap_admin(conn: &Connection, username: &str, password: &str) -> Result<bool, String> {
+    // Defensive: a legacy local `admin` is renamed even if the caller
+    // skipped init_db/migrate; a name conflict fails loudly here too.
+    db::migrate_local_admin_to_breakglass(conn)?;
     if db::count(conn, "user") > 0 {
         return Ok(false);
     }
+    let username = db::effective_bootstrap_username(username);
     if password.len() < 8 {
         return Err("admin password must be at least 8 characters".into());
     }

@@ -19,7 +19,9 @@ The program is now at `target/release/forgesot`.
 ## 2. Create the database and the admin user
 
 Pick your own password. There is no default password — if you do not set
-one, no admin is created.
+one, no admin is created. Note: `admin` is reserved for Molecule OIDC
+SSO, so asking for `admin` creates the local break-glass user
+`breakglass-admin` — that is the name you log in with locally.
 
 ```sh
 FORGESOT_ADMIN_USER=admin FORGESOT_ADMIN_PASSWORD='my-own-password' \
@@ -49,7 +51,7 @@ Press Ctrl+C to stop. Only one ForgeSoT can use a database file at a time.
 ## 4. Make an API token (for scripts)
 
 ```sh
-./target/release/forgesot token create --db forgesot.db --user admin --name my-script
+./target/release/forgesot token create --db forgesot.db --user breakglass-admin --name my-script
 ```
 
 It prints a token like `fst_abcd1234_...`. Copy it now — it is shown only
@@ -97,7 +99,8 @@ The first allocated IP is `10.0.0.1/24` (the `.0` network address is skipped).
 
 ## 7. Use the GUI
 
-Start with `--with-gui`, open http://127.0.0.1:8080/, log in as admin.
+Start with `--with-gui`, open http://127.0.0.1:8080/, log in as
+`breakglass-admin` with the password you picked in step 2.
 Left side lists every kind of object. Click one to see the list, click a
 row for details, use "+ New" to create. Forms are built automatically
 from the same schema the API uses. On a prefix page you can see

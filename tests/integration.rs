@@ -37,7 +37,7 @@ fn start(gui: bool) -> Server {
     let conn = forgesot::init_db(&path).unwrap();
     forgesot::bootstrap_admin(&conn, "admin", "testpass123").unwrap();
     let admin_id: String = conn
-        .query_row("SELECT id FROM user WHERE username='admin'", [], |r| r.get(0))
+        .query_row("SELECT id FROM user WHERE username='breakglass-admin'", [], |r| r.get(0))
         .unwrap();
     // plain non-superuser with no grants
     let plain_id = forgesot::util::new_uuid();
