@@ -897,6 +897,13 @@ pub fn import_csv(
                 continue;
             }
             if col == "id" {
+                // Reject quote/angle/space/slash-bearing IDs before the
+                // upsert lookup too: they are stored-XSS payloads in
+                // GUI attributes (see validate::valid_object_id).
+                validate::check_object_id(cell).map_err(|mut err| {
+                    err.message = format!("row {}: {}", row_no, err.message);
+                    err
+                })?;
                 input.insert("id".into(), json!(cell));
                 continue;
             }
@@ -912,18 +919,19 @@ pub fn import_csv(
             input.insert(col.clone(), v);
         }
         if let Some(u) = user {
-            if e.name == "user"
-                && input.get("is_superuser").and_then(|v| v.as_bool()) == Some(true)
-                && !u.is_superuser
-            {
-                return Err(VErr::new(403, format!("row {}: only superusers can grant superuser", row_no)));
-            }
-            if e.name == "api_token"
-                && input.get("user_id").and_then(|v| v.as_str()) != Some(u.id.as_str())
-                && !u.is_superuser
-            {
-                return Err(VErr::new(403, format!("row {}: cannot create tokens for other users", row_no)));
-            }
+            // Same delegated-admin guard as REST: CSV create/upsert
+            // must not reset a privileged user's password, grant
+            // groups the importer does not hold, etc.
+            let existing = input
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|id| db::fetch(conn, e, id));
+            api::guard_privileged(conn, e, &input, u, existing.as_ref()).map_err(
+                |mut err| {
+                    err.message = format!("row {}: {}", row_no, err.message);
+                    err
+                },
+            )?;
         }
         // export -> import round-trip on the same DB: existing id updates
         if let Some(existing_id) = input.get("id").and_then(|v| v.as_str()).map(|x| x.to_string()) {

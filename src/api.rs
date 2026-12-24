@@ -152,9 +152,14 @@ pub fn prepare(
                 }
             }
         }
-        // import may supply id
+        // import may supply id, but only in the safe ID charset
+        // (stored-XSS via quote/angle-bearing CSV/JSON import IDs)
         if allow_import_only {
-            if let Some(id) = input.get("id").and_then(|v| v.as_str()) {
+            if let Some(idv) = input.get("id") {
+                let Some(id) = idv.as_str() else {
+                    return Err(VErr::new(422, "id must be a string").field("id", "must be a string"));
+                };
+                validate::check_object_id(id)?;
                 obj.insert("id".into(), json!(id));
             }
         }
@@ -367,6 +372,14 @@ pub fn insert_object(
             obj.insert("depth".into(), json!(0));
         }
     }
+    // Central create-path ID check: every insert (REST, bulk, CSV/JSON
+    // import, template instantiation) carries a safe-charset ID.
+    // Updates deliberately do not re-check, so a legacy row stays
+    // editable/deletable; the GUI escapes it in attributes regardless.
+    match validate::s(obj, "id") {
+        Some(id) => validate::check_object_id(id)?,
+        None => return Err(VErr::new(422, "id is required").field("id", "required")),
+    }
     validate::validate(conn, e, obj, None)?;
     let mut cols: Vec<String> = vec![];
     let mut vals: Vec<rusqlite::types::Value> = vec![];
@@ -507,6 +520,16 @@ pub fn update_object(
     vals.push(rusqlite::types::Value::Text(id.to_string()));
     conn.execute(&sql, rusqlite::params_from_iter(vals.iter()))
         .map_err(|err| VErr::new(409, format!("update failed: {}", err)))?;
+    if e.name == "user"
+        && (validate::s(patch, "password").is_some()
+            || patch.get("is_active").and_then(|v| v.as_bool()) == Some(false))
+    {
+        // Password change (or deactivation) revokes every existing
+        // session for that user, in the same transaction: a stolen /
+        // stale session must not outlive the credential it was minted
+        // under. API tokens are deliberately not revoked here.
+        let _ = conn.execute("DELETE FROM _sessions WHERE user_id=?1", params![id]);
+    }
     if e.name == "prefix" {
         recompute_prefix_hierarchy(conn);
     }
@@ -1333,16 +1356,13 @@ fn handle(
             let Some(patch) = body.as_object() else {
                 return err_resp(400, "bad_json", "body must be a JSON object");
             };
-            if e.name == "user"
-                && patch.get("is_superuser").and_then(|v| v.as_bool()) == Some(true)
-                && !user.is_superuser
-            {
-                return err_resp(403, "forbidden", "only superusers can grant superuser");
-            }
             match db::fetch(&conn, e, id) {
                 Some(cur) => {
                     if !crate::rbac::object_allowed(&conn, &user, e, "change", &cur) {
                         return err_resp(403, "forbidden", "object is outside your permission constraints");
+                    }
+                    if let Err(e2) = guard_privileged(&conn, e, patch, &user, Some(&cur)) {
+                        return verr_resp(&e2);
                     }
                     if let Ok(resulting) = prepare(e, patch, Some(&cur), false) {
                         if !crate::rbac::object_allowed(&conn, &user, e, "change", &resulting) {
@@ -1375,8 +1395,12 @@ fn handle(
                 Some(cur) if !crate::rbac::object_allowed(&conn, &user, e, "delete", &cur) => {
                     return err_resp(403, "forbidden", "object is outside your permission constraints");
                 }
+                Some(cur) => {
+                    if let Err(e2) = guard_privileged_delete(&conn, e, &cur, &user) {
+                        return verr_resp(&e2);
+                    }
+                }
                 None => return err_resp(404, "not_found", "not found"),
-                _ => {}
             }
             tx(&conn, || delete_object(&conn, e, id, Some(&user.id), request_id))
                 .map(|obj| resp(200, json!({"deleted": true, "id": id, "label": db::label_of(&obj)})))
@@ -1417,17 +1441,8 @@ fn create_one(
     let Some(input) = body.as_object() else {
         return err_resp(400, "bad_json", "body must be a JSON object");
     };
-    if e.name == "user"
-        && input.get("is_superuser").and_then(|v| v.as_bool()) == Some(true)
-        && !user.is_superuser
-    {
-        return err_resp(403, "forbidden", "only superusers can create superusers");
-    }
-    if e.name == "api_token"
-        && input.get("user_id").and_then(|v| v.as_str()) != Some(user.id.as_str())
-        && !user.is_superuser
-    {
-        return err_resp(403, "forbidden", "cannot create tokens for other users");
+    if let Err(e2) = guard_privileged(conn, e, input, user, None) {
+        return verr_resp(&e2);
     }
     // idempotency replay (7-day window, 8.7)
     let idem_key = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
@@ -1490,18 +1505,204 @@ fn create_one(
     }
 }
 
-fn guard_privileged(e: &Entity, input: &Map<String, Value>, user: &AuthUser) -> Result<(), VErr> {
-    if e.name == "user"
-        && input.get("is_superuser").and_then(|v| v.as_bool()) == Some(true)
-        && !user.is_superuser
+fn group_ids_of(obj: Option<&Map<String, Value>>) -> Vec<String> {
+    obj.and_then(|o| o.get("group_ids"))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Groups that confer privilege-administration power: a write grant
+/// (add/change/delete) on user/group/permission/api_token (or `*`),
+/// plus the seeded/SSO admin group names (which carry no permission
+/// rows because their members are superusers by construction).
+fn privileged_group_ids(conn: &Connection) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    if let Some(ge) = entity("group") {
+        for g in validate::all_rows(conn, ge) {
+            let name = validate::s(&g, "name").unwrap_or("").to_ascii_lowercase();
+            if matches!(name.as_str(), "admins" | "sso-admins" | "user-admins" | "administrators") {
+                if let Some(id) = validate::s(&g, "id") {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    }
+    if let Some(pe) = entity("permission") {
+        for p in validate::all_rows(conn, pe) {
+            let ent = validate::s(&p, "entity").unwrap_or("");
+            if !matches!(ent, "user" | "group" | "permission" | "api_token" | "*") {
+                continue;
+            }
+            let writes = p
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter().any(|x| {
+                        matches!(x.as_str(), Some("add") | Some("change") | Some("delete"))
+                    })
+                })
+                .unwrap_or(false);
+            if writes {
+                if let Some(gid) = validate::s(&p, "group_id") {
+                    out.insert(gid.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn user_is_privileged(
+    privileged_groups: &std::collections::HashSet<String>,
+    obj: &Map<String, Value>,
+) -> bool {
+    obj.get("is_superuser").and_then(|v| v.as_bool()) == Some(true)
+        || group_ids_of(Some(obj))
+            .iter()
+            .any(|g| privileged_groups.contains(g))
+}
+
+/// Delegated-administration guard (all user/api_token write paths:
+/// single, bulk, CSV import). A non-superuser who was granted user
+/// `change` must not be able to take over a privileged account or
+/// escalate: previously only `is_superuser=true` and token-minting
+/// for others were blocked, so PATCHing a superuser's `password`
+/// (or `group_ids`/`is_active`) was a full takeover.
+///
+/// Rules for non-superusers (superusers retain full control):
+/// - never grant `is_superuser`;
+/// - on a privileged target (superuser, or member of a privileged
+///   group) never change username/email/password/group_ids/
+///   is_superuser/is_active — except own password/email;
+/// - never add a group the actor does not themselves hold (create,
+///   PATCH, bulk and CSV alike; unchanged groups in a GUI form save
+///   are not "added", so ordinary delegated edits still work);
+/// - never create a token for another user or reassign a token's
+///   `user_id` (reassigning own token to a superuser is takeover).
+/// `password_hash` is not a registry field, so PATCHing it is
+/// already rejected as an unknown field by `prepare`.
+pub fn guard_privileged(
+    conn: &Connection,
+    e: &Entity,
+    input: &Map<String, Value>,
+    user: &AuthUser,
+    existing: Option<&Map<String, Value>>,
+) -> Result<(), VErr> {
+    if user.is_superuser {
+        return Ok(());
+    }
+    if e.name == "api_token" {
+        match existing {
+            None => {
+                if input.get("user_id").and_then(|v| v.as_str()) != Some(user.id.as_str()) {
+                    return Err(VErr::new(403, "cannot create tokens for other users"));
+                }
+            }
+            Some(cur) => {
+                if let Some(uid) = input.get("user_id") {
+                    if cur.get("user_id") != Some(uid) {
+                        return Err(VErr::new(
+                            403,
+                            "only superusers can reassign an API token to another user",
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if e.name != "user" {
+        return Ok(());
+    }
+    // grant superuser (create, or flip an existing non-superuser)
+    if input.get("is_superuser").and_then(|v| v.as_bool()) == Some(true)
+        && existing
+            .and_then(|c| c.get("is_superuser"))
+            .and_then(|v| v.as_bool())
+            != Some(true)
     {
         return Err(VErr::new(403, "only superusers can grant superuser"));
     }
-    if e.name == "api_token"
-        && input.get("user_id").and_then(|v| v.as_str()) != Some(user.id.as_str())
-        && !user.is_superuser
-    {
-        return Err(VErr::new(403, "cannot create tokens for other users"));
+    // groups: only newly-added groups are a grant, and the actor must
+    // hold every one of them
+    if input.contains_key("group_ids") {
+        let new_groups = group_ids_of(Some(input));
+        let old_groups = group_ids_of(existing);
+        let actor_groups = entity("user")
+            .and_then(|ue| db::fetch(conn, ue, &user.id))
+            .map(|row| group_ids_of(Some(&row)))
+            .unwrap_or_default();
+        for g in &new_groups {
+            if !old_groups.contains(g) && !actor_groups.contains(g) {
+                return Err(VErr::new(
+                    403,
+                    "cannot grant a group you do not hold",
+                ));
+            }
+        }
+    }
+    // privileged target: identity/privilege fields are superuser-only
+    if let Some(cur) = existing {
+        let privileged_groups = privileged_group_ids(conn);
+        if user_is_privileged(&privileged_groups, cur) {
+            let self_target = validate::s(cur, "id") == Some(user.id.as_str());
+            let changed = |field: &str| -> bool {
+                match field {
+                    // existing rows never carry the virtual password
+                    "password" => validate::s(input, "password").is_some(),
+                    "group_ids" => {
+                        input.contains_key("group_ids")
+                            && {
+                                let mut a = group_ids_of(Some(input));
+                                let mut b = group_ids_of(Some(cur));
+                                a.sort();
+                                b.sort();
+                                a != b
+                            }
+                    }
+                    _ => {
+                        input.contains_key(field)
+                            && input.get(field) != cur.get(field)
+                    }
+                }
+            };
+            for field in ["username", "email", "password", "group_ids", "is_superuser", "is_active"] {
+                if changed(field) && !(self_target && matches!(field, "email" | "password")) {
+                    return Err(VErr::new(
+                        403,
+                        format!(
+                            "only superusers can change '{}' on a privileged user",
+                            field
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Non-superusers must not delete a privileged user either (same
+/// takeover/DoS class as PATCHing one).
+pub fn guard_privileged_delete(
+    conn: &Connection,
+    e: &Entity,
+    cur: &Map<String, Value>,
+    user: &AuthUser,
+) -> Result<(), VErr> {
+    if user.is_superuser || e.name != "user" {
+        return Ok(());
+    }
+    if user_is_privileged(&privileged_group_ids(conn), cur) {
+        return Err(VErr::new(
+            403,
+            "only superusers can delete a privileged user",
+        ));
     }
     Ok(())
 }
@@ -1518,7 +1719,7 @@ fn bulk_create(conn: &Connection, e: &Entity, body: &Value, user: &AuthUser, req
             let Some(input) = item.as_object() else {
                 return Err(VErr::new(422, format!("objects[{}] must be an object", idx)));
             };
-            guard_privileged(e, input, user)?;
+            guard_privileged(conn, e, input, user, None)?;
             let mut obj = prepare(e, input, None, false)
                 .map_err(|mut e2| { e2.message = format!("objects[{}]: {}", idx, e2.message); e2 })?;
             if !crate::rbac::object_allowed(conn, user, e, "add", &obj) {
@@ -1570,9 +1771,9 @@ fn bulk_update(conn: &Connection, e: &Entity, body: &Value, user: &AuthUser, req
             let mut patch = input.clone();
             patch.remove("id");
             patch.remove("version");
-            guard_privileged(e, &patch, user)?;
             let cur = db::fetch(conn, e, id)
                 .ok_or_else(|| VErr::new(404, format!("{} {} not found", e.name, id)))?;
+            guard_privileged(conn, e, &patch, user, Some(&cur))?;
             if !crate::rbac::object_allowed(conn, user, e, "change", &cur) {
                 return Err(VErr::new(403, "object is outside your permission constraints"));
             }
@@ -1615,6 +1816,7 @@ fn bulk_delete(conn: &Connection, e: &Entity, body: &Value, user: &AuthUser, req
             if !crate::rbac::object_allowed(conn, user, e, "delete", &cur) {
                 return Err(VErr::new(403, "object is outside your permission constraints"));
             }
+            guard_privileged_delete(conn, e, &cur, user)?;
             delete_object(conn, e, id, Some(&user.id), request_id)?;
             n += 1;
         }

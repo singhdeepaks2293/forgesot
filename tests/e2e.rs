@@ -244,3 +244,181 @@ fn json_export_import_with_circular_references() {
         "SELECT cluster_id FROM device WHERE name='cyc-sw'", [], |r| r.get(0)).unwrap();
     assert_eq!(cluster_id.as_deref(), Some(cluster["id"].as_str().unwrap()));
 }
+
+#[test]
+fn csv_import_rejects_xss_object_ids_and_gui_escapes_attributes() {
+    let srv = start();
+    // Quote/angle/space/slash-bearing import IDs are stored-XSS
+    // payloads for GUI data-id / option-value attributes: reject all.
+    for bad_id in [
+        "x\" onmouseover=\"alert(1)",
+        "<svg onload=alert(1)>",
+        "a b",
+        "a/b",
+        "..",
+        "'single-quote",
+        "a?b",
+        "a#b",
+    ] {
+        let csv = format!(
+            "id,name,slug\n\"{}\",XSS,xss-t\n",
+            bad_id.replace('"', "\"\"")
+        );
+        let (st, v) = srv.req_raw("POST", "/api/v1/tenants/import.csv", &srv.admin, csv, "text/csv");
+        assert_eq!(st, 422, "id {:?} must be rejected: {}", bad_id, v);
+    }
+    let (st, v) = srv.req("GET", "/api/v1/tenants?slug=xss-t", &srv.admin, None);
+    assert_eq!(st, 200);
+    assert_eq!(v["count"], 0, "no malicious-id row may be stored: {}", v);
+
+    // A safe external ID still imports and round-trips.
+    let csv = "id,name,slug\ntenant:eu-west_1.2,CSV ID,csv-id\n";
+    let (st, v) = srv.req_raw("POST", "/api/v1/tenants/import.csv", &srv.admin, csv.into(), "text/csv");
+    assert_eq!(st, 201, "safe custom id import: {}", v);
+    let (st, v) = srv.req("GET", "/api/v1/tenants/tenant:eu-west_1.2", &srv.admin, None);
+    assert_eq!(st, 200, "{}", v);
+    assert_eq!(v["name"], "CSV ID");
+
+    // FK references carry the same charset rule.
+    let (st, v) = srv.req("POST", "/api/v1/tenants", &srv.admin, Some(json!({
+        "name":"Bad FK","slug":"bad-fk","group_id":"x\" onmouseover=\"alert(1)"
+    })));
+    assert_eq!(st, 422, "quote-bearing FK id must be rejected: {}", v);
+
+    // GUI: esc() is attribute-safe and every id/plural interpolation
+    // into an attribute goes through it; no inline onclick handlers.
+    let gui = std::fs::read_to_string(
+        format!("{}/assets/gui.html", env!("CARGO_MANIFEST_DIR")),
+    ).unwrap();
+    for needle in ["&amp;", "&lt;", "&gt;", "&quot;", "&#39;",
+                   "data-id=\"'+esc(x.id)+'\"", "data-id=\"'+esc(r.id)+'\"",
+                   "data-p=\"'+esc(p)+'\"", "data-plural=\"'+esc(e.plural)+'\"",
+                   "value=\"'+esc(x.id)+'\""] {
+        assert!(gui.contains(needle), "gui.html must contain {}", needle);
+    }
+    for sink in ["data-id=\"'+x.id+'\"", "data-id=\"'+r.id+'\"",
+                 "value=\"'+x.id+'\"", "data-p=\"'+p+'\"",
+                 " onclick=\"", " onclick='"] {
+        assert!(!gui.contains(sink), "gui.html must not contain sink {}", sink);
+    }
+}
+
+#[test]
+fn delegated_user_admin_cannot_take_over_privileged_users() {
+    let srv = start();
+    let admin_id = srv.id_by("users", "username", "breakglass-admin");
+    // bob: delegated user-admin (user + api_token write), not superuser
+    let ua = srv.create("groups", json!({"name":"delegated-user-admins"}));
+    srv.create("permissions", json!({"group_id":ua["id"],"entity":"user","actions":["view","add","change","delete"]}));
+    srv.create("permissions", json!({"group_id":ua["id"],"entity":"api_token","actions":["view","add","change"]}));
+    // powerful: privilege-admin group bob does NOT hold
+    let powerful = srv.create("groups", json!({"name":"powerful"}));
+    srv.create("permissions", json!({"group_id":powerful["id"],"entity":"permission","actions":["view","change"]}));
+    let viewers = srv.create("groups", json!({"name":"viewers"}));
+    srv.create("permissions", json!({"group_id":viewers["id"],"entity":"tenant","actions":["view"]}));
+
+    let bob = srv.create("users", json!({"username":"bob","password":"bobpass12345","group_ids":[ua["id"]]}));
+    let carol = srv.create("users", json!({"username":"carol","password":"carolpass123","group_ids":[viewers["id"]]}));
+    let dave = srv.create("users", json!({"username":"dave","password":"davepass1234","group_ids":[powerful["id"]]}));
+    let erin = srv.create("users", json!({"username":"erin","password":"erinpass1234","group_ids":[viewers["id"]]}));
+    let (st, tok) = srv.req("POST", "/api/v1/api-tokens", &srv.admin, Some(json!({"user_id":bob["id"],"name":"bob"})));
+    assert_eq!(st, 201, "{}", tok);
+    let bob_tok = tok["token"].as_str().unwrap().to_string();
+    let bob_token_id = tok["id"].as_str().unwrap().to_string();
+    let patch = |id: &str, body: Value| {
+        srv.req("PATCH", &format!("/api/v1/users/{}", id), &bob_tok, Some(body)).0
+    };
+
+    // Privileged targets: superuser and privileged-group member.
+    for target in [&admin_id, dave["id"].as_str().unwrap()] {
+        assert_eq!(patch(target, json!({"password":"pwnedpass123"})), 403, "password takeover");
+        assert_eq!(patch(target, json!({"is_active":false})), 403, "deactivate privileged");
+        assert_eq!(patch(target, json!({"group_ids":[]})), 403, "strip privileged groups");
+        assert_eq!(patch(target, json!({"username":"pwned"})), 403, "rename privileged");
+        assert_eq!(patch(target, json!({"email":"pwned@example.com"})), 403, "email privileged");
+    }
+    // password_hash is not a writable field at all.
+    assert_eq!(patch(&admin_id, json!({"password_hash":"x"})), 422);
+    let (st, v) = srv.req("GET", &format!("/api/v1/users/{}", admin_id), &srv.admin, None);
+    assert_eq!(st, 200);
+    assert_eq!(v["username"], "breakglass-admin");
+    assert_eq!(v["is_active"], true);
+
+    // Own privilege escalation blocked; own password change allowed.
+    assert_eq!(patch(bob["id"].as_str().unwrap(),
+        json!({"group_ids":[ua["id"], powerful["id"]]})), 403, "grant self unheld group");
+    assert_eq!(patch(bob["id"].as_str().unwrap(), json!({"is_superuser":true})), 403);
+    assert_eq!(patch(bob["id"].as_str().unwrap(), json!({"password":"bobnewpass123"})), 200);
+
+    // Ordinary delegated work still works, and a password change
+    // revokes the target's existing sessions.
+    {
+        let conn = rusqlite::Connection::open(&srv.path).unwrap();
+        conn.execute(
+            "INSERT INTO _sessions(token_hash,user_id,csrf,expires_at,read_only,oidc)
+             VALUES('deadbeef',?1,'csrf',9999999999,0,0)",
+            rusqlite::params![carol["id"].as_str().unwrap()],
+        ).unwrap();
+    }
+    assert_eq!(patch(carol["id"].as_str().unwrap(), json!({"password":"carolnewpass1"})), 200);
+    {
+        let conn = rusqlite::Connection::open(&srv.path).unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM _sessions WHERE user_id=?1",
+            rusqlite::params![carol["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "password change must revoke sessions");
+    }
+    assert_eq!(patch(carol["id"].as_str().unwrap(), json!({"email":"carol@example.com"})), 200);
+    // Unchanged groups (GUI form save) are not a grant; adding an
+    // unheld group is.
+    assert_eq!(patch(carol["id"].as_str().unwrap(), json!({"group_ids":[viewers["id"]]})), 200);
+    assert_eq!(patch(carol["id"].as_str().unwrap(), json!({"group_ids":[powerful["id"]]})), 403);
+
+    // Create / bulk / CSV cannot grant unheld groups or touch admin.
+    let (st, _) = srv.req("POST", "/api/v1/users", &bob_tok, Some(json!({
+        "username":"mallory","password":"mallorypass1","group_ids":[powerful["id"]]})));
+    assert_eq!(st, 403, "create with unheld group");
+    let (st, _) = srv.req("POST", "/api/v1/users", &bob_tok, Some(json!({
+        "username":"frank","password":"frankpass123"})));
+    assert_eq!(st, 201, "ordinary delegated create");
+    let (st, _) = srv.req("POST", "/api/v1/users/bulk", &bob_tok, Some(json!({"objects":[
+        {"username":"grace","password":"gracepass123","group_ids":[powerful["id"]]}]})));
+    assert_eq!(st, 403, "bulk create with unheld group");
+    let (st, _) = srv.req("PATCH", "/api/v1/users/bulk", &bob_tok, Some(json!({"objects":[
+        {"id":erin["id"],"group_ids":[powerful["id"]]}]})));
+    assert_eq!(st, 403, "bulk grant unheld group");
+    let (st, _) = srv.req("PATCH", "/api/v1/users/bulk", &bob_tok, Some(json!({"objects":[
+        {"id":admin_id,"password":"pwnedpass123"}]})));
+    assert_eq!(st, 403, "bulk patch superuser password");
+    let csv = format!(
+        "username,password,group_ids\nhenry,henrypass123,\"[\"\"{}\"\" ]\"\n",
+        powerful["id"].as_str().unwrap()
+    );
+    let (st, v) = srv.req_raw("POST", "/api/v1/users/import.csv", &bob_tok, csv, "text/csv");
+    assert_eq!(st, 403, "csv grant unheld group: {}", v);
+    let csv = format!(
+        "id,username,password\n{},breakglass-admin,pwnedpass123\n", admin_id
+    );
+    let (st, v) = srv.req_raw("POST", "/api/v1/users/import.csv", &bob_tok, csv, "text/csv");
+    assert_eq!(st, 403, "csv upsert superuser password: {}", v);
+
+    // Delete and token-reassignment takeover paths.
+    let (st, _) = srv.req("DELETE", &format!("/api/v1/users/{}", dave["id"].as_str().unwrap()), &bob_tok, None);
+    assert_eq!(st, 403, "delete privileged user");
+    let (st, _) = srv.req("DELETE", "/api/v1/users/bulk", &bob_tok, Some(json!({"ids":[admin_id]})));
+    assert_eq!(st, 403, "bulk delete superuser");
+    let (st, _) = srv.req("PATCH", &format!("/api/v1/api-tokens/{}", bob_token_id), &bob_tok,
+        Some(json!({"user_id":admin_id})));
+    assert_eq!(st, 403, "reassign own token to superuser");
+    let (st, _) = srv.req("PATCH", &format!("/api/v1/api-tokens/{}", bob_token_id), &bob_tok,
+        Some(json!({"name":"bob-renamed"})));
+    assert_eq!(st, 200, "ordinary token rename");
+
+    // Superuser retains full control.
+    let (st, v) = srv.req("PATCH", &format!("/api/v1/users/{}", dave["id"].as_str().unwrap()),
+        &srv.admin, Some(json!({"password":"davenewpass123"})));
+    assert_eq!(st, 200, "superuser resets privileged password: {}", v);
+    let (st, v) = srv.req("PATCH", &format!("/api/v1/users/{}", erin["id"].as_str().unwrap()),
+        &srv.admin, Some(json!({"group_ids":[powerful["id"]]})));
+    assert_eq!(st, 200, "superuser grants any group: {}", v);
+}

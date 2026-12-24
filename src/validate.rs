@@ -63,6 +63,33 @@ fn fetch(conn: &Connection, name: &str, id: &str) -> Option<Map<String, Value>> 
     entity(name).and_then(|e| db::fetch(conn, e, id))
 }
 
+/// Object IDs are interpolated into GUI data-attributes, option values
+/// and URL path segments, so an import-supplied ID must never carry
+/// quotes, angle brackets, whitespace/control or path separators
+/// (stored-XSS / route-confusion via CSV/JSON import). Generated IDs
+/// are UUIDs; imports may keep an external ID only in this charset:
+/// `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` (leading alnum also rejects
+/// "." / ".." path segments).
+pub fn valid_object_id(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 128
+        && v.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
+pub fn check_object_id(v: &str) -> VRes<()> {
+    if valid_object_id(v) {
+        Ok(())
+    } else {
+        Err(bad(
+            "id must match ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ \
+             (no quotes, angle brackets, spaces or slashes)",
+        )
+        .field("id", "invalid object id"))
+    }
+}
+
 fn valid_slug(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 100
@@ -100,6 +127,15 @@ pub fn validate_field_types(e: &Entity, o: &Map<String, Value>) -> VRes<()> {
                 }
                 if f.required && v.as_str().unwrap().trim().is_empty() {
                     return Err(err("must not be empty"));
+                }
+                // FK values are object IDs: same charset as `id` itself,
+                // so a quote-bearing reference can never be stored and
+                // later rendered into a GUI attribute.
+                if f.ty == "fk"
+                    && !v.as_str().unwrap().is_empty()
+                    && !valid_object_id(v.as_str().unwrap())
+                {
+                    return Err(err("invalid object id reference"));
                 }
             }
             "slug" => {
@@ -197,6 +233,11 @@ pub fn validate_field_types(e: &Entity, o: &Map<String, Value>) -> VRes<()> {
                 };
                 if a.iter().any(|x| !x.is_string()) {
                     return Err(err("must be an array of strings"));
+                }
+                if f.ty == "fklist"
+                    && a.iter().any(|x| !valid_object_id(x.as_str().unwrap()))
+                {
+                    return Err(err("invalid object id reference"));
                 }
             }
             "ints" => {
